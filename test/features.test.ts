@@ -184,6 +184,18 @@ describe('colors', () => {
         expect([...parseColor('rgb(300, -5, 50%)')]).toEqual([255, 0, 128, 255]);
     });
 
+    it('reads `none` as 0 and `transparent` as clear, and is gray for an rgb() it cannot read', async () => {
+        const {parseColor} = await import('../src/render/tessellate');
+        expect([...parseColor('rgb(255 0 0 / none)')]).toEqual([255, 0, 0, 0]);
+        expect([...parseColor('rgb(none 128 0)')]).toEqual([0, 128, 0, 255]);
+        expect([...parseColor('transparent')]).toEqual([0, 0, 0, 0]);
+        const gray = [136, 136, 136, 255];
+        expect([...parseColor('rgb(invalid)')]).toEqual(gray);
+        expect([...parseColor('rgb(255 0)')]).toEqual(gray);
+        expect([...parseColor('rgb(255 0 0 / var(--a))')]).toEqual(gray);
+        expect([...parseColor('rgb(1 2 3 4 5)')]).toEqual(gray);
+    });
+
     it('reads any other CSS color through a canvas, and falls back to gray', async () => {
         const {parseColor} = await import('../src/render/tessellate');
         expect([...parseColor('darkgreen')]).toEqual([136, 136, 136, 255]);

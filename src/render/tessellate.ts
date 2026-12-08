@@ -180,20 +180,23 @@ export function parseColor(css: string, normalized = false): Uint8Array {
         black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008000', blue: '#0000ff', yellow: '#ffff00',
         orange: '#ffa500', purple: '#800080', gray: '#808080', grey: '#808080', silver: '#c0c0c0', navy: '#000080',
         magenta: '#ff00ff', fuchsia: '#ff00ff', lime: '#00ff00', brown: '#a52a2a', teal: '#008080', maroon: '#800000',
+        transparent: '#00000000',
     };
     if (named[hex.toLowerCase()]) return parseColor(named[hex.toLowerCase()]);
     const rgb = /^rgba?\(([^)]+)\)$/i.exec(hex);
     if (rgb) {
         const parts = rgb[1].split(/[\s,/]+/).filter((s) => s.length);
-        for (let i = 0; i < 3 && i < parts.length; i++) {
-            const v = parts[i].endsWith('%') ? parseFloat(parts[i]) * 255 / 100 : parseFloat(parts[i]);
-            out[i] = Math.round(Math.max(0, Math.min(255, v || 0)));
+        // `none` is 0 in CSS. Anything else that is not a number (a var(), a typo) is no color
+        // read here: as NaN it would have drawn black, or with no alpha at all.
+        const vals = parts.map((s) => (s.toLowerCase() === 'none' ? 0 : /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?%?$/i.test(s) ? parseFloat(s) / (s.endsWith('%') ? 100 : 1) : NaN));
+        if ((vals.length === 3 || vals.length === 4) && vals.every((v) => Number.isFinite(v))) {
+            for (let i = 0; i < 3; i++) {
+                const v = parts[i].endsWith('%') ? vals[i] * 255 : vals[i];
+                out[i] = Math.round(Math.max(0, Math.min(255, v)));
+            }
+            if (vals.length > 3) out[3] = Math.round(Math.max(0, Math.min(1, vals[3])) * 255);
+            return out;
         }
-        if (parts.length > 3) {
-            const a = parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
-            out[3] = Math.round(Math.max(0, Math.min(1, a)) * 255);
-        }
-        return out;
     }
     const norm = normalized ? null : normalizeColor(hex);
     return norm ? parseColor(norm, true) : out;
