@@ -32,6 +32,24 @@ describe('layer options', () => {
         expect(() => layer.setSizes(untyped({}) as never)).toThrow(/`sizes` must be a function/);
     });
 
+    it('refuses setGraph without a line graph, and keeps the graph it had', () => {
+        const layer = new LaneLayer({id: 'lanes', graph, sizes});
+        expect(() => layer.setGraph(untyped({}) as never)).toThrow(/`graph` must be a line graph/);
+        expect(layer.laneFeatures({zoom: 15, extent: 'full'}).features.length).toBeGreaterThan(0);
+    });
+
+    it('refuses numbers that are not numbers, which would reach the shader as NaN', () => {
+        expect(() => new LaneLayer({id: 'lanes', graph, sizes, opacity: NaN})).toThrow(/`opacity` must be a finite number/);
+        expect(() => new LaneLayer({id: 'lanes', graph, sizes, dashFade: NaN})).toThrow(/`dashFade` must be a finite number/);
+        expect(() => new LaneLayer({id: 'lanes', graph, sizes, restDelay: '60' as unknown as number})).toThrow(/`restDelay` must be a finite number/);
+        const layer = new LaneLayer({id: 'lanes', graph, sizes});
+        expect(() => layer.setOpacity(NaN)).toThrow(/`opacity` must be a finite number/);
+        expect(() => layer.setDashFade(undefined as unknown as number)).toThrow(/`dashFade` must be a finite number/);
+        // Out of range is still clamped, not refused.
+        layer.setOpacity(7);
+        layer.setDashFade(-5);
+    });
+
     it('names the field when the sizes are not drawable', () => {
         const oldName = (() => ({spacing: 8, width: 6, casing: 1})) as never;
         expect(() => layoutAtZoom(graph, 15, oldName)).toThrow(/casingWidth.*got.*"casingWidth":"undefined"/);

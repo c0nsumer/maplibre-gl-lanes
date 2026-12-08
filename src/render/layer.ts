@@ -486,10 +486,10 @@ export class LaneLayer implements CustomLayerInterface {
         this.id = opts.id;
         this.graph = opts.graph;
         // Refused here so a bad option does not surface inside MapLibre's render loop.
-        if (!opts.graph || !Array.isArray(opts.graph.edges)) throw new TypeError('maplibre-gl-lanes: `graph` must be a line graph from `buildLineGraph`');
+        requireGraph(opts.graph);
         requireSizesFunction(opts.sizes);
         this.sizes = opts.sizes;
-        this.opacity = Math.max(0, Math.min(1, opts.opacity ?? 1));
+        this.opacity = Math.max(0, Math.min(1, finite('opacity', opts.opacity ?? 1)));
         this.zoomEpsilon = opts.zoomEpsilon ?? 0.25;
         this.smooth = opts.smooth ?? true;
         this.openFolds = opts.openFolds ?? true;
@@ -499,8 +499,8 @@ export class LaneLayer implements CustomLayerInterface {
         this.useWorker = opts.worker ?? true;
         this.onBuild = opts.onBuild ?? null;
         this.restBuild = opts.restBuild ?? false;
-        this.restDelay = Math.max(0, opts.restDelay ?? 60);
-        this.dashFade = Math.max(0, opts.dashFade ?? 0);
+        this.restDelay = Math.max(0, finite('restDelay', opts.restDelay ?? 60));
+        this.dashFade = Math.max(0, finite('dashFade', opts.dashFade ?? 0));
         const casingCss = opts.casingColor === undefined ? '#333333' : opts.casingColor;
         this.casing = casingCss === null ? null : rgba(parseColor(casingCss));
         this.computeOrigin();
@@ -508,6 +508,7 @@ export class LaneLayer implements CustomLayerInterface {
 
     /** Replace the graph (e.g. after re-ordering or filtering routes). */
     setGraph(graph: LineGraph): void {
+        requireGraph(graph);
         this.graph = graph;
         this.generation++;
         this.layoutCache.clear();
@@ -550,7 +551,7 @@ export class LaneLayer implements CustomLayerInterface {
 
     /** Change the opacity of the whole layer, 0 to 1, without a rebuild. */
     setOpacity(opacity: number): void {
-        this.opacity = Math.max(0, Math.min(1, opacity));
+        this.opacity = Math.max(0, Math.min(1, finite('opacity', opacity)));
         this.map?.triggerRepaint();
     }
 
@@ -587,7 +588,7 @@ export class LaneLayer implements CustomLayerInterface {
 
     /** Change the dash fade, ms; 0 snaps. A fade under way keeps its own length. */
     setDashFade(ms: number): void {
-        this.dashFade = Math.max(0, ms);
+        this.dashFade = Math.max(0, finite('dashFade', ms));
     }
 
     /**
@@ -1728,6 +1729,16 @@ function buildComposite(gl: WebGL2RenderingContext): Composite | null {
     } catch {
         return null;
     }
+}
+
+function requireGraph(graph: unknown): void {
+    if (!graph || !Array.isArray((graph as {edges?: unknown}).edges)) throw new TypeError('maplibre-gl-lanes: `graph` must be a line graph from `buildLineGraph`');
+}
+
+/** Max and min pass NaN through, and as a uniform it draws nothing, with no error. */
+function finite(name: string, value: number): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`maplibre-gl-lanes: \`${name}\` must be a finite number, got ${String(value)}`);
+    return value;
 }
 
 function rgba(c: Uint8Array): Float32Array {
