@@ -405,7 +405,10 @@ export function deriveChains(nodes: GraphNode[], edges: GraphEdge[], routes: Map
             let arriving: [number, number] | null = null;
             let nextEdge: GraphEdge | null = startEdge;
             while (nextEdge) {
-                const forward = nextEdge.a === node;
+                // A loop back to its own node is at this node by both ends, so the node does not
+                // say which way it is walked: with its flow where it has one, else as it lies.
+                const forward = nextEdge.a !== nextEdge.b ? nextEdge.a === node
+                    : !(nextEdge.oneway && (nextEdge.direction.get(rid) ?? 0) < 0);
                 steps.push({edge: nextEdge.id, forward});
                 unused.delete(nextEdge.id);
                 const far = forward ? nextEdge.b : nextEdge.a;

@@ -96,3 +96,37 @@ describe('one-way flow at a node', () => {
         expect(after).toEqual(before);
     });
 });
+
+describe('a one-way loop back to its own node', () => {
+    // A stem east into the origin, and a loop that leaves the origin and comes back to it with
+    // no other junction on the way: one edge, at the node by both of its ends.
+    const stem = line('R', [[-0.01, 0], [0, 0]], 'yes');
+    const ring: [number, number][] = [[0, 0], [0.01, 0], [0.01, 0.01], [0, 0.01], [0, 0]];
+    const walked = (features: Feature[]) => {
+        const g = buildLineGraph(features, {onewayProperty: 'oneway'});
+        const loop = g.edges.find((e) => e.a === e.b)!;
+        const step = g.chains.get('R')!.flatMap((c) => c.steps).find((s) => s.edge === loop.id)!;
+        return {with: step.forward ? 1 : -1, flow: loop.direction.get('R')};
+    };
+
+    it('is walked the way it flows, whichever way its edge lies', () => {
+        for (const features of [
+            [stem, line('R', ring, 'yes')],
+            [line('R', ring, 'yes'), stem],
+            // Drawn in two pieces, so the edge is built from the far end and lies against the flow.
+            [line('R', ring.slice(3), 'yes'), stem, line('R', ring.slice(0, 4), 'yes')],
+        ]) {
+            const w = walked(features);
+            expect(w.flow).not.toBe(0);
+            expect(w.with).toBe(w.flow);
+        }
+    });
+
+    it('still joins the stem to both ends of the loop', () => {
+        const g = buildLineGraph([line('R', ring.slice(3), 'yes'), stem, line('R', ring.slice(0, 4), 'yes')], {onewayProperty: 'oneway'});
+        const loop = g.edges.find((e) => e.a === e.b)!;
+        const n = g.nodes[loop.a];
+        const pairs = n.transitions.filter((t) => t.route === 'R').map((t) => [n.ports[t.from].edge === loop.id, n.ports[t.to].edge === loop.id].filter(Boolean).length);
+        expect(pairs).toEqual([1, 1]);
+    });
+});
