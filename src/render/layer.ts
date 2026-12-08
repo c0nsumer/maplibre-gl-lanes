@@ -870,6 +870,10 @@ export class LaneLayer implements CustomLayerInterface {
     }
 
     onAdd(map: LaneMap, anyGl: AnyGlContext): void {
+        // MapLibre calls onRemove from removeLayer only: setStyle and map.remove drop the style
+        // without it, and the layer comes back here still holding the last context's buffers,
+        // which its vertex arrays would go on reading.
+        if (this.map) this.onRemove(this.map, anyGl);
         // MapLibre 5.x can still hand over WebGL1 on very old browsers.
         if (!isWebGL2(anyGl)) {
             console.error('maplibre-gl-lanes: this map has a WebGL1 context; the lane layer needs WebGL2 and will not draw.');
@@ -942,6 +946,8 @@ export class LaneLayer implements CustomLayerInterface {
         this.mesh = null;
         this.map = null;
         this.gl = null;
+        // The depth is read again: the same place in another style or map is another depth.
+        this.depthPlace = -1;
     }
 
     /** A failure is logged once and draws nothing, rather than throwing every frame. */
