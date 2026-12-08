@@ -6,6 +6,8 @@ import {join} from 'node:path';
  * Dev only: the page's `snap()` POSTs a canvas PNG to /__shot?name=..., saved
  * to $SHOT_DIR (default ./shots), to review renders from remote browsers.
  */
+const SHOT_LIMIT = 32 * 1024 * 1024;
+
 function shotSink(): Plugin {
     return {
         name: 'shot-sink',
@@ -16,8 +18,19 @@ function shotSink(): Plugin {
                 const dir = process.env.SHOT_DIR ?? join(process.cwd(), 'shots');
                 mkdirSync(dir, {recursive: true});
                 const chunks: Buffer[] = [];
-                req.on('data', (c) => chunks.push(c));
+                // The server listens on the network, for phones: a canvas PNG is a few MB, and
+                // nothing larger is kept.
+                let size = 0;
+                req.on('data', (c: Buffer) => {
+                    size += c.length;
+                    if (size > SHOT_LIMIT) {
+                        res.statusCode = 413;
+                        res.end();
+                        req.destroy();
+                    } else chunks.push(c);
+                });
                 req.on('end', () => {
+                    if (size > SHOT_LIMIT) return;
                     writeFileSync(join(dir, `${name}.png`), Buffer.concat(chunks));
                     res.statusCode = 204;
                     res.end();

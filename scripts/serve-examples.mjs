@@ -3,10 +3,13 @@
 // bundler or staging step.
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
-import {extname, join, normalize, resolve} from 'node:path';
+import {extname, join, normalize, resolve, sep} from 'node:path';
 
 const root = resolve(new URL('..', import.meta.url).pathname);
 const port = Number(process.env.PORT ?? 5178);
+// This machine only, unless asked: the root holds more than the examples. HOST=0.0.0.0 opens it
+// to the network, to try a page on a phone.
+const host = process.env.HOST ?? '127.0.0.1';
 const types = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8',
@@ -19,11 +22,18 @@ const types = {
 };
 
 createServer(async (req, res) => {
-    let path = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    let path;
+    try {
+        path = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    } catch {
+        // A malformed escape throws, and thrown here it would take the server down.
+        res.writeHead(400).end('bad request');
+        return;
+    }
     if (path.endsWith('/')) path += 'index.html';
     // Keep '..' in the request from escaping the repository.
     const file = join(root, normalize(path));
-    if (!file.startsWith(root)) {
+    if (file !== root && !file.startsWith(root + sep)) {
         res.writeHead(403).end('forbidden');
         return;
     }
@@ -34,4 +44,4 @@ createServer(async (req, res) => {
     } catch {
         res.writeHead(404).end(`not found: ${path}`);
     }
-}).listen(port, () => console.log(`examples on http://127.0.0.1:${port}/examples/`));
+}).listen(port, host, () => console.log(`examples on http://${host}:${port}/examples/`));
