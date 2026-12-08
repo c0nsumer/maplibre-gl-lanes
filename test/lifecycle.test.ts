@@ -154,3 +154,31 @@ describe('a view that reaches a pole, as a globe can', () => {
         expect(t.drawn.size).toBeGreaterThan(0);
     });
 });
+
+describe('the depth MapLibre gives the layer', () => {
+    it('is read again when terrain goes, which changes it with the layer still in its place', () => {
+        const layer = new LaneLayer({id: 'lanes', graph, sizes: () => ({spacing: 8, width: 6, casingWidth: 1}), worker: false});
+        const t = trackingGl();
+        const ranges: number[] = [];
+        // With terrain MapLibre draws every layer in order with the depth test off, and the range
+        // is what the last 3D pass left: from 0. Without, it is this layer's own depth.
+        let terrain: object | null = {};
+        const gl = new Proxy(t.gl, {
+            get: (target, name: string) => {
+                if (name === 'getParameter') return () => (terrain ? new Float32Array([0, 1]) : new Float32Array([0.75, 0.75]));
+                if (name === 'depthRange') return (near: number) => {
+                    ranges.push(near);
+                };
+                return (target as unknown as Record<string, unknown>)[name];
+            },
+        });
+        const map = {...mapStub(), getTerrain: () => terrain, getLayersOrder: () => ['bg', 'lanes']};
+        layer.onAdd(map, gl);
+        layer.render(gl, args);
+        expect(ranges[ranges.length - 1]).toBe(0);
+        terrain = null;
+        layer.render(gl, args);
+        // Left at 0, the lanes would pass the depth test over every opaque layer above them.
+        expect(ranges[ranges.length - 1]).toBe(0.75);
+    });
+});

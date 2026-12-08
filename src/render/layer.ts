@@ -1331,9 +1331,13 @@ export class LaneLayer implements CustomLayerInterface {
         gl.uniform1f(uniforms.u_fade, fade ? Math.max(0, fadeT) : 1);
         if (fade) gl.uniform1f(uniforms.u_along_scale_old, Math.pow(2, zoom - fade.from.zoom));
         // Every draw is set out from the depth MapLibre gave this layer, and restored to it. That
-        // depth follows from the layer's place in the style alone, and reading it is a round trip
-        // to the GPU process, so it is read again only when the place changes.
-        const place = this.map.getLayersOrder ? this.map.getLayersOrder().indexOf(this.id) : -1;
+        // depth follows from the layer's place in the style, and reading it is a round trip to the
+        // GPU process, so it is read again only when the place changes. Or when terrain comes or
+        // goes: with terrain MapLibre draws every layer in order with the depth test off, the
+        // range is what a 3D pass left, from 0, and kept after terrain went it would put the
+        // lanes over every opaque layer above them.
+        const order = this.map.getLayersOrder ? this.map.getLayersOrder().indexOf(this.id) : -1;
+        const place = order < 0 ? -1 : order * 2 + (this.map.getTerrain() ? 1 : 0);
         if (place < 0 || place !== this.depthPlace) {
             const range = gl.getParameter(gl.DEPTH_RANGE) as Float32Array | null;
             this.depthBase = range ? range[0] : 1 - DEPTH_GAP;
