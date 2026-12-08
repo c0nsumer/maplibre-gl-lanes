@@ -422,6 +422,11 @@ export class LaneLayer implements CustomLayerInterface {
     private restTimer: ReturnType<typeof setTimeout> | null = null;
     /** The zoom has held still at another zoom than the build's: build for it. */
     private restPending = false;
+    /**
+     * The zoom has held still since it last moved. A build that was in flight when it settled
+     * lands for another zoom with no event left to come, so it asks for the rest build itself.
+     */
+    private zoomAtRest = false;
     private onZoomEvent = () => this.zoomMoved();
     private onMoveEnd = () => this.zoomSettled();
     private dashFade: number;
@@ -595,6 +600,7 @@ export class LaneLayer implements CustomLayerInterface {
 
     private zoomMoved(): void {
         this.restPending = false;
+        this.zoomAtRest = false;
         if (this.restTimer !== null) clearTimeout(this.restTimer);
         // A wheel zoom holds its moveend some 200 ms past its last frame; an ease or a pinch
         // ends with moveend in the frame of its last zoom, where the timer has not yet run.
@@ -604,6 +610,7 @@ export class LaneLayer implements CustomLayerInterface {
     private zoomSettled(): void {
         if (this.restTimer !== null) clearTimeout(this.restTimer);
         this.restTimer = null;
+        this.zoomAtRest = true;
         if (!this.restBuildPending()) return;
         this.restPending = true;
         this.map!.triggerRepaint();
@@ -903,6 +910,7 @@ export class LaneLayer implements CustomLayerInterface {
         if (this.restTimer !== null) clearTimeout(this.restTimer);
         this.restTimer = null;
         this.restPending = false;
+        this.zoomAtRest = false;
         this.fade = null;
         const gl = this.gl;
         if (!gl) {
@@ -1145,6 +1153,7 @@ export class LaneLayer implements CustomLayerInterface {
         this.built = {zoom: res.zoom, bounds: res.bounds, width: checkedSizes(this.sizes, res.zoom).width, request: res.id};
         this.timings = {layoutMs: res.layoutMs, meshMs: res.meshMs, renderThreadMs: performance.now() - t0, fadeMs: this.fadeMs, fadeReadMs: this.fadeReadMs};
         this.finished();
+        if (this.zoomAtRest && this.restBuildPending()) this.restPending = true;
         this.map?.triggerRepaint();
     }
 

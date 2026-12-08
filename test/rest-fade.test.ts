@@ -446,3 +446,74 @@ describe('a dash fade after a worker build', () => {
         expect(res.fadeFrom).toEqual([1, 12345]);
     });
 });
+
+describe('a zoom that settles while a worker build is in flight', () => {
+    afterEach(() => {
+        disposeWorkers();
+        delete (globalThis as {Worker?: unknown}).Worker;
+    });
+
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    function start() {
+        FakeWorker.requests = [];
+        (globalThis as {Worker?: unknown}).Worker = FakeWorker;
+        const builds: LaneBuildInfo[] = [];
+        const layer = new LaneLayer({id: 'lanes', graph, sizes, restBuild: true, onBuild: (i) => builds.push(i)});
+        const rec = recordingGl();
+        const map = mapStub(17.5);
+        layer.onAdd(map, rec.gl);
+        layer.render(rec.gl, args);
+        return {layer, rec, map, builds};
+    }
+
+    /** As MapLibre would: a frame for each repaint the layer asked for, until it asks no more. */
+    async function drain(t: ReturnType<typeof start>) {
+        for (let i = 0; i < 8; i++) {
+            const asked = t.map.repaints;
+            await flush();
+            if (t.map.repaints === asked) return;
+            t.layer.render(t.rec.gl, args);
+        }
+    }
+
+    it('still gets its rest build when the zoom went out and came back', async () => {
+        const t = start();
+        await drain(t);
+        expect(t.layer.getBuildInfo()!.zoom).toBe(17.5);
+        // Past the margin, so a build for 17.2 goes out; the zoom is back before it lands.
+        t.map.zoom = 17.2;
+        t.map.fire('zoom');
+        t.layer.render(t.rec.gl, args);
+        t.map.zoom = 17.5;
+        t.map.fire('zoom');
+        t.map.fire('moveend');
+        await drain(t);
+        expect(t.layer.getBuildInfo()!.zoom).toBe(17.5);
+        expect(t.layer.restBuildPending()).toBe(false);
+        expect(t.builds.map((b) => b.zoom)).toEqual([17.5, 17.2, 17.5]);
+    });
+
+    it('still gets its rest build when the first build had not landed', async () => {
+        const t = start();
+        t.map.zoom = 17.7;
+        t.map.fire('zoom');
+        t.map.fire('moveend');
+        await drain(t);
+        expect(t.layer.getBuildInfo()!.zoom).toBe(17.7);
+        expect(t.layer.restBuildPending()).toBe(false);
+    });
+
+    it('waits for the zoom to hold still when the build lands mid-gesture', async () => {
+        vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+        const t = start();
+        t.map.zoom = 17.7;
+        t.map.fire('zoom');
+        // The build for 17.5 lands with the gesture still under way: no rest build yet.
+        await Promise.resolve();
+        await Promise.resolve();
+        t.layer.render(t.rec.gl, args);
+        expect(t.layer.getBuildInfo()!.zoom).toBe(17.5);
+        expect(FakeWorker.requests.filter((r) => r.kind === 'layout')).toHaveLength(1);
+    });
+});
