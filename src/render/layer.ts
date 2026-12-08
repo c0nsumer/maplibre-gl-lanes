@@ -1022,8 +1022,10 @@ export class LaneLayer implements CustomLayerInterface {
         const ne = lngLatToMercator(b.getEast(), b.getNorth());
         const minX = Math.min(sw[0], ne[0]), maxX = Math.max(sw[0], ne[0]);
         const minY = Math.min(sw[1], ne[1]), maxY = Math.max(sw[1], ne[1]);
-        const mx = (maxX - minX) * this.cullMargin;
-        const my = (maxY - minY) * this.cullMargin;
+        // A view that reaches a pole is infinitely tall, and infinity times a margin of 0 is NaN,
+        // which no edge is inside.
+        const mx = this.cullMargin ? (maxX - minX) * this.cullMargin : 0;
+        const my = this.cullMargin ? (maxY - minY) * this.cullMargin : 0;
         return {minX: minX - mx, minY: minY - my, maxX: maxX + mx, maxY: maxY + my};
     }
 

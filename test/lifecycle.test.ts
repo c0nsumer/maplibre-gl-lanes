@@ -75,12 +75,12 @@ function trackingGl() {
     return {gl, live, reads, filled, drawn};
 }
 
-function mapStub() {
+function mapStub(north = 1) {
     const listeners: string[] = [];
     return {
         listeners,
         getTerrain: () => null, getZoom: () => 15, getPixelRatio: () => 1, triggerRepaint: () => {},
-        getBounds: () => ({getWest: () => -1, getSouth: () => -1, getEast: () => 1, getNorth: () => 1}),
+        getBounds: () => ({getWest: () => -1, getSouth: () => -1, getEast: () => 1, getNorth: () => north}),
         unproject: () => ({lng: 0, lat: 0}),
         on: (type: string) => {
             listeners.push(type);
@@ -142,5 +142,15 @@ describe('a layer added again without having been removed', () => {
         expect(mapA.listeners).toEqual([]);
         for (const set of Object.values(first.live)) expect(set.size).toBe(0);
         expect(second.drawn.size).toBeGreaterThan(0);
+    });
+});
+
+describe('a view that reaches a pole, as a globe can', () => {
+    it('still draws with no cull margin, where the view is infinitely tall in Mercator', () => {
+        const layer = new LaneLayer({id: 'lanes', graph, sizes: () => ({spacing: 8, width: 6, casingWidth: 1}), worker: false, cullMargin: 0});
+        const t = trackingGl();
+        layer.onAdd(mapStub(90), t.gl);
+        layer.render(t.gl, args);
+        expect(t.drawn.size).toBeGreaterThan(0);
     });
 });
