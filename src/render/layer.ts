@@ -1104,8 +1104,8 @@ export class LaneLayer implements CustomLayerInterface {
 
     private sendLayout(zoom: number, bounds: Bounds | null): boolean {
         const req = this.layoutRequest(zoom, bounds, 'built');
-        if (this.dashFade) {
-            req.keepPhase = true;
+        if (this.dashFade) req.keepPhase = true;
+        if (this.dashFade || this.fade) {
             const from = this.fadeCandidates(zoom);
             if (from.length) req.fadeFrom = from;
         }
@@ -1203,10 +1203,11 @@ export class LaneLayer implements CustomLayerInterface {
      * itself; a worker reads it from the build it kept.
      */
     private fadeSource(zoom: number, withPaths: boolean): Fade | null {
-        if (!this.dashFade || !this.built || !this.builtWith || this.builtWith.graph !== this.graph) return null;
+        if (!this.built || !this.builtWith || this.builtWith.graph !== this.graph) return null;
         const f = this.fade;
+        // Before the test of `dashFade`: set to 0 mid-fade, it is for the fades to come.
         if (f && (this.built.zoom === zoom || (performance.now() - f.start) / f.duration < 0.5)) return f;
-        if (this.built.zoom === zoom) return null;
+        if (!this.dashFade || this.built.zoom === zoom) return null;
         const layout = withPaths ? this.getLayout() : null;
         if (withPaths && !layout) return null;
         const from: FadeFrom = {

@@ -336,6 +336,19 @@ describe('a build landing mid-fade', () => {
         layer.render(rec.gl, args);
         expect(rec.uniforms.get('u_fade')![0]).toBeCloseTo(0.5, 6);
     });
+
+    it('runs on through a pan when dashFade is set to 0, which is for the fades to come', () => {
+        const {layer, rec, clock} = fading();
+        layer.setDashFade(0);
+        clock.now += 100;
+        layer.setSizes(sizes);
+        layer.render(rec.gl, args);
+        expect(rec.uniforms.get('u_fade')![0]).toBeCloseTo(1 / 3, 6);
+        // Once it is over, a build for another zoom snaps.
+        clock.now += 300;
+        layer.render(rec.gl, args);
+        expect(rec.uniforms.get('u_fade')).toEqual([1]);
+    });
 });
 
 /** Runs the real handlers, cloning in both directions as a worker would. */
