@@ -1708,10 +1708,14 @@ function releaseOffscreen(gl: WebGL2RenderingContext, target: Offscreen): void {
 
 function buildComposite(gl: WebGL2RenderingContext): Composite | null {
     try {
+        const vs = compile(gl, gl.VERTEX_SHADER, COMPOSITE_VERTEX_SHADER);
+        const fs = compile(gl, gl.FRAGMENT_SHADER, COMPOSITE_FRAGMENT_SHADER);
         const program = gl.createProgram()!;
-        gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, COMPOSITE_VERTEX_SHADER));
-        gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, COMPOSITE_FRAGMENT_SHADER));
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
         gl.linkProgram(program);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
             gl.deleteProgram(program);
             return null;

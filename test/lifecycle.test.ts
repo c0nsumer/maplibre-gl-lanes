@@ -29,7 +29,7 @@ const ARRAY_BUFFER = 0x8892, FRAMEBUFFER_COMPLETE = 0x8cd5;
 
 /** Tracks what is alive, which buffers each vertex array reads, and which were filled or drawn. */
 function trackingGl() {
-    const live = {buffers: new Set<object>(), vaos: new Set<object>(), programs: new Set<object>(), framebuffers: new Set<object>()};
+    const live = {buffers: new Set<object>(), vaos: new Set<object>(), programs: new Set<object>(), framebuffers: new Set<object>(), shaders: new Set<object>()};
     const reads = new Map<object, Set<object>>();
     const filled = new Set<object>();
     const drawn = new Set<object>();
@@ -46,6 +46,7 @@ function trackingGl() {
         createBuffer: make(live.buffers), deleteBuffer: (b: object) => live.buffers.delete(b),
         createVertexArray: make(live.vaos), deleteVertexArray: (v: object) => live.vaos.delete(v),
         createProgram: make(live.programs), deleteProgram: (p: object) => live.programs.delete(p),
+        createShader: make(live.shaders), deleteShader: (s: object) => live.shaders.delete(s),
         createFramebuffer: make(live.framebuffers), deleteFramebuffer: (f: object) => live.framebuffers.delete(f),
         bindVertexArray: (v: object | null) => {
             vao = v;
