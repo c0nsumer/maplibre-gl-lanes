@@ -157,6 +157,9 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
     const colorProp = opts.colorProperty ?? 'color';
     const nameProp = opts.nameProperty ?? 'name';
     const snap = opts.snapDegrees ?? 1e-7;
+    // Vertices are matched by their coordinates divided by this: at 0 or less every vertex of a
+    // quadrant lands on one key, and the graph comes out empty with nothing said.
+    if (!(snap > 0) || !Number.isFinite(snap)) throw new RangeError(`maplibre-gl-lanes: snapDegrees must be a positive number, got ${snap}`);
     const onewayProp = opts.onewayProperty;
     // The one-way value must not change along an edge, so it rides the uniform properties.
     const uniform = onewayProp && !(opts.uniformProperties ?? []).includes(onewayProp)

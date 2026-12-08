@@ -45,6 +45,15 @@ describe('layer options', () => {
     });
 });
 
+describe('graph options', () => {
+    it('refuses a snapDegrees that cannot match vertices, where 0 would leave an empty graph', () => {
+        for (const snapDegrees of [0, -1e-7, NaN, Infinity]) {
+            expect(() => buildLineGraph(fc.features, {routeProperty: 'route_id', snapDegrees})).toThrow(/snapDegrees must be a positive number/);
+        }
+        expect(buildLineGraph(fc.features, {routeProperty: 'route_id', snapDegrees: 1e-6}).edges.length).toBeGreaterThan(0);
+    });
+});
+
 describe('the tile a layer anchors its mesh in', () => {
     const line = (route: string, coordinates: [number, number][]) => ({
         type: 'Feature' as const, properties: {route}, geometry: {type: 'LineString' as const, coordinates},

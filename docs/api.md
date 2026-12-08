@@ -43,7 +43,7 @@ shared ways. GPX tracks and GTFS shapes do not.
 | `colorProperty` | `'color'` | Feature property holding the route color. `routes` overrides it. |
 | `nameProperty` | `'name'` | Feature property holding the route name. |
 | `routes` | none | Route metadata by id (`Record<string, Partial<RouteMeta>>`). It overrides the per-feature properties. |
-| `snapDegrees` | `1e-7` | Coordinate rounding used to match shared vertices, in degrees. |
+| `snapDegrees` | `1e-7` | Coordinate rounding used to match shared vertices, in degrees. It must be above 0; anything else throws a `RangeError`. |
 | `uniformProperties` | none | Feature properties that must stay the same along an edge, by name. |
 | `onewayProperty` | none | Feature property saying the path is one-way, by name. |
 
