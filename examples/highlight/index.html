@@ -74,14 +74,17 @@ map.on('load', async () => {
 
         const sharing = hit.routes.filter((id) => id !== hit.route);
         const trail = hit.properties.trail_name;
+        // Names come from the data, so they go in as text, not as HTML.
+        const body = document.createElement('div');
+        const title = document.createElement('b');
+        title.textContent = nameOf(hit.route);
+        body.append(title);
+        if (trail) body.append(document.createElement('br'), `along ${trail}`);
+        if (sharing.length) body.append(document.createElement('br'), `shares this path with ${sharing.map(nameOf).join(', ')}`);
         popup
             // The point on the lane, not the pointer.
             .setLngLat(hit.lngLat)
-            .setHTML(
-                `<b>${nameOf(hit.route)}</b>` +
-                (trail ? `<br />along ${trail}` : '') +
-                (sharing.length ? `<br />shares this path with ${sharing.map(nameOf).join(', ')}` : '')
-            )
+            .setDOMContent(body)
             .addTo(map);
     });
 });

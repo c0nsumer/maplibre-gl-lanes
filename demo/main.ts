@@ -106,7 +106,15 @@ async function main() {
     const visible = new Set<string>(full.routes.keys());
     for (const [id, meta] of full.routes) {
         const l = document.createElement('label');
-        l.innerHTML = `<input type="checkbox" checked data-route="${id}" /> <span style="display:inline-block;width:10px;height:10px;background:${meta.color};border:1px solid #333"></span> ${meta.name ?? id}`;
+        // Built as nodes: the names and colors come from whatever file `?data=` names.
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = true;
+        box.dataset.route = id;
+        const swatch = document.createElement('span');
+        swatch.style.cssText = 'display:inline-block;width:10px;height:10px;border:1px solid #333';
+        swatch.style.background = meta.color;
+        l.append(box, ' ', swatch, ` ${meta.name ?? id}`);
         panel.appendChild(l);
     }
 
@@ -276,8 +284,19 @@ async function main() {
             const hit = layer.queryLane(ev.point, 8);
             if (hit) {
                 const others = hit.routes.filter((r) => r !== hit.route).map((r) => full.routes.get(r)?.name ?? r);
-                const trail = typeof hit.properties.trail_name === 'string' && hit.properties.trail_name ? `<br><small>${hit.properties.trail_name}</small>` : '';
-                popup.setLngLat(hit.lngLat).setHTML(`<b>${hit.name ?? hit.route}</b>${trail}${others.length ? `<br><small>shares this path with ${others.join(', ')}</small>` : ''}<br><small>${hit.distancePx.toFixed(1)} px from lane</small>`).addTo(map);
+                const body = document.createElement('div');
+                const title = document.createElement('b');
+                title.textContent = hit.name ?? hit.route;
+                body.append(title);
+                const note = (text: string) => {
+                    const small = document.createElement('small');
+                    small.textContent = text;
+                    body.append(document.createElement('br'), small);
+                };
+                if (typeof hit.properties.trail_name === 'string' && hit.properties.trail_name) note(hit.properties.trail_name);
+                if (others.length) note(`shares this path with ${others.join(', ')}`);
+                note(`${hit.distancePx.toFixed(1)} px from lane`);
+                popup.setLngLat(hit.lngLat).setDOMContent(body).addTo(map);
             }
             else popup.remove();
             // Shift-click lifts every route on the path, such as a road that
