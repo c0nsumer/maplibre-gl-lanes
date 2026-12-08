@@ -374,6 +374,8 @@ export interface LaneMap {
     unproject(point: [number, number] | {x: number; y: number}): {lng: number; lat: number};
     /** Both versions have it; optional so a stub without it still fits. */
     getLayersOrder?(): string[];
+    /** For the globe's scale; optional so a stub without it still fits. */
+    getCenter?(): {lat: number};
     /** For `restBuild`; optional so a stub without them still fits. */
     on?(type: 'zoom' | 'moveend', listener: () => void): unknown;
     off?(type: 'zoom' | 'moveend', listener: () => void): unknown;
@@ -1295,7 +1297,13 @@ export class LaneLayer implements CustomLayerInterface {
         const built = this.built ? this.built.zoom : zoom;
         const dashStyle = built === zoom ? style : checkedSizes(this.sizes, built);
         const alongScale = Math.pow(2, zoom - built);
-        const unitsPerPx = frame.unitsPerMercator / (512 * Math.pow(2, zoom));
+        // On the globe MapLibre sizes the sphere so the map's center has Mercator's scale at this
+        // zoom, and its prelude widens by 1 / cos(latitude) at each vertex. Its own line layer
+        // divides by the same at the center (`transform.getPixelScale()`, not public), eased by
+        // the same transition; without that, lanes at 60 N sat twice as far apart as asked.
+        const centerLat = pd.projectionTransition > 0 && this.map.getCenter ? this.map.getCenter().lat : 0;
+        const globeScale = 1 + (1 / Math.cos((centerLat * Math.PI) / 180) - 1) * pd.projectionTransition;
+        const unitsPerPx = frame.unitsPerMercator / (512 * Math.pow(2, zoom)) / globeScale;
 
         gl.useProgram(program);
         gl.bindVertexArray(vao);
