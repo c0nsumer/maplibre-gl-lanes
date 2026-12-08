@@ -5,7 +5,7 @@
  */
 import {describe, it, expect} from 'vitest';
 import {readFileSync} from 'node:fs';
-import {buildLineGraph} from '../src/core/graph';
+import {buildLineGraph, filterGraph} from '../src/core/graph';
 import {orderLanes} from '../src/core/order';
 import {layoutAtZoom} from '../src/core/layout';
 import {LaneLayer, type LaneLayerOptions} from '../src/render/layer';
@@ -42,5 +42,25 @@ describe('layer options', () => {
 
     it('accepts a casing width of 0', () => {
         expect(layoutAtZoom(graph, 15, () => ({spacing: 8, width: 6, casingWidth: 0})).paths.length).toBeGreaterThan(0);
+    });
+});
+
+describe('the tile a layer anchors its mesh in', () => {
+    const line = (route: string, coordinates: [number, number][]) => ({
+        type: 'Feature' as const, properties: {route}, geometry: {type: 'LineString' as const, coordinates},
+    });
+    const tileOf = (g: ReturnType<typeof buildLineGraph>) => (new LaneLayer({id: 'lanes', graph: g, sizes}) as unknown as {tile: {z: number}}).tile;
+
+    it('is sized to the routes left by filterGraph, not to the ones it hid', () => {
+        const local = line('local', [[0.1, 0.1], [0.102, 0.102]]);
+        const full = buildLineGraph([line('far', [[-5, 0.1], [5, 0.1]]), local]);
+        const alone = tileOf(buildLineGraph([local]));
+        expect(tileOf(full).z).toBeLessThan(alone.z);
+        expect(tileOf(filterGraph(full, (r) => r === 'local'))).toEqual(alone);
+    });
+
+    it('is the whole world for a graph with every route hidden', () => {
+        const full = buildLineGraph([line('far', [[-5, 0.1], [5, 0.1]])]);
+        expect(tileOf(filterGraph(full, () => false))).toEqual({z: 0, x: 0, y: 0});
     });
 });

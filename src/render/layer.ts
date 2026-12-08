@@ -846,6 +846,9 @@ export class LaneLayer implements CustomLayerInterface {
     private computeOrigin(): void {
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         for (const node of this.graph.nodes) {
+            // `filterGraph` keeps the nodes of the routes it hides, with nothing at them: sized
+            // to those, a few routes of a wide graph would get the wide graph's coarse tile.
+            if (!node.ports.length) continue;
             if (node.x < minX) minX = node.x;
             if (node.x > maxX) maxX = node.x;
             if (node.y < minY) minY = node.y;
