@@ -224,8 +224,12 @@ have every bend rounded by a quadratic fillet, so the line stays within 1.5
 px of the path at every zoom (under a bundle, within a quarter of the
 bundle's half width, where the simplification tolerance grows the same way),
 and a bend sharper than 60 degrees is rounded by 1.5 lane pitches instead,
-so a corner in the path stays a corner; and the whole thing is culled to the
-viewport. The rounding is a fillet and not an interpolating spline because a
+so a corner in the path stays a corner. Under a single lane on its path that
+corner fillet is shortened until it passes within 1.5 px of the corner's
+vertex too: the full fillet is there to give a bundle's inside lane room to
+turn, and at a switchback it passed 4 px inside the vertex, off a marker
+drawn there. A bundle of two lanes or more keeps the full fillet. And the
+whole thing is culled to the viewport. The rounding is a fillet and not an interpolating spline because a
 spline through sparse vertices bows meters off the path at gentle bends,
 which put a lane beside markers drawn on the source line. A lane is a claim
 about where the path is: rounding it is fine, relocating it is not.

@@ -588,13 +588,17 @@ export function ccwAngle(a: Vec, b: Vec): number {
  * long sweep and a sharper one a tighter turn. A bend past `cornerBendDeg`
  * is a corner the data means (a T, a switchback): the runs between corners
  * are rounded apart and each corner is then rounded by `cornerPx`, so a
- * corner stays a corner. Bends under `minBendDeg` are left as they are.
+ * corner stays a corner. With `cornerDeviationPx`, a corner's fillet is
+ * shortened until its apex is that close to the corner's vertex, though
+ * never under `cornerMinPx`: a marker drawn on the source line sits on the
+ * vertex, and a long fillet at a sharp corner passes well inside it. Bends
+ * under `minBendDeg` are left as they are.
  *
  * A fillet takes at most 0.4 of the run to the next rounded bend, so close
  * bends keep their own arcs and the line's ends are never reached: a line
  * leaves its end along its first segment.
  */
-export function roundBends(p: Polyline, deviationPx: number, minBendDeg = 3, cornerBendDeg = 180, cornerPx = 0): Polyline {
+export function roundBends(p: Polyline, deviationPx: number, minBendDeg = 3, cornerBendDeg = 180, cornerPx = 0, cornerDeviationPx = Infinity, cornerMinPx = 0): Polyline {
     const n = p.length / 2;
     if (n < 3) return p.slice();
     if (cornerBendDeg < 180) {
@@ -609,7 +613,7 @@ export function roundBends(p: Polyline, deviationPx: number, minBendDeg = 3, cor
                 for (let k = out.length ? 2 : 0; k < run.length; k += 2) out.push(run[k], run[k + 1]);
                 from = c;
             }
-            return cornerPx > 0 ? roundCorners(out, p, corners, cornerPx) : out;
+            return cornerPx > 0 ? roundCorners(out, p, corners, cornerPx, cornerDeviationPx, cornerMinPx) : out;
         }
     }
     const cosMin = Math.cos((minBendDeg * Math.PI) / 180);
@@ -667,7 +671,7 @@ export function roundBends(p: Polyline, deviationPx: number, minBendDeg = 3, cor
  * of the run to the next corner, passing over any gentler bend in between,
  * so close corners keep their own arcs.
  */
-function roundCorners(out: Polyline, src: Polyline, corners: number[], radiusPx: number): Polyline {
+function roundCorners(out: Polyline, src: Polyline, corners: number[], radiusPx: number, deviationPx: number, minPx: number): Polyline {
     const n = src.length / 2;
     const cum = new Float64Array(n);
     for (let i = 1; i < n; i++) {
@@ -684,7 +688,11 @@ function roundCorners(out: Polyline, src: Polyline, corners: number[], radiusPx:
         const c = corners[ci];
         const prev = ci > 0 ? corners[ci - 1] : 0;
         const next = ci + 1 < corners.length ? corners[ci + 1] : n - 1;
-        let r = Math.min(radiusPx, 0.4 * (cum[c] - cum[prev]), 0.4 * (cum[next] - cum[c]));
+        // A quadratic fillet's apex is half its tangent length times the sine of half the bend
+        // from the corner.
+        const halfSin = Math.sqrt(Math.max(0, (1 - bendAt(src, c)) / 2));
+        const capped = Math.min(radiusPx, Math.max(minPx, deviationPx / (0.5 * halfSin || 1e-9)));
+        let r = Math.min(capped, 0.4 * (cum[c] - cum[prev]), 0.4 * (cum[next] - cum[c]));
         if (r < 0.05) continue;
         const cx = src[c * 2], cy = src[c * 2 + 1];
         let at = -1;
@@ -695,9 +703,20 @@ function roundCorners(out: Polyline, src: Polyline, corners: number[], radiusPx:
             }
         }
         if (at <= 0 || at >= out.length - 2) continue;
-        const back = walkAlong(out, at, -2, r, lastFwd);
-        const fwd = walkAlong(out, at, 2, r, null);
+        let back = walkAlong(out, at, -2, r, lastFwd);
+        let fwd = walkAlong(out, at, 2, r, null);
         r = Math.min(r, back.got, fwd.got);
+        // The legs are not straight where gentler bends were rounded next to the corner, and
+        // the apex is then farther off than the bend alone gives. It is measured, and the walk
+        // shortened to suit.
+        for (let pass = 0; pass < 4 && r > minPx; pass++) {
+            const apex = 0.5 * Math.hypot((back.x + fwd.x) / 2 - cx, (back.y + fwd.y) / 2 - cy);
+            if (apex <= deviationPx * 1.02) break;
+            r = Math.max(minPx, (r * deviationPx) / apex);
+            back = walkAlong(out, at, -2, r, lastFwd);
+            fwd = walkAlong(out, at, 2, r, null);
+            r = Math.min(r, back.got, fwd.got);
+        }
         if (r < 0.05) continue;
         const steps = Math.max(4, Math.min(12, Math.round(r / 2)));
         const arc: Polyline = [];

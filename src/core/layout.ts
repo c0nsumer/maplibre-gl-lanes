@@ -142,7 +142,11 @@ const MAX_MERGE_PASSES = 4;
  * below what a chevron or marker drawn on the source line shows as off. See `bendBudget`.
  */
 const BEND_DEVIATION_PX = 1.5;
-/** Bends sharper than this are corners the data means, rounded by `CORNER_RADIUS_LANES` instead. */
+/**
+ * Bends sharper than this are corners the data means, rounded by `CORNER_RADIUS_LANES` instead.
+ * Under a single lane on its path the corner fillet is held to `BEND_DEVIATION_PX` of the corner's
+ * vertex as well (see `roundedPx`).
+ */
 const CORNER_BEND_DEG = 60;
 /**
  * A junction turn runs to where the two lines meet and rounds that corner, so a T looks like a T.
@@ -660,7 +664,11 @@ function bendBudget(st: ZoomState, edges: number[]): number {
 }
 
 function roundedPx(st: ZoomState, p: Polyline, edges: number[]): Polyline {
-    return simplify(roundBends(p, bendBudget(st, edges), 3, CORNER_BEND_DEG, CORNER_RADIUS_LANES * st.spacing), SIMPLIFY_TOLERANCE_PX);
+    let widest = 0;
+    for (const edge of edges) widest = Math.max(widest, widestOffset(st, edge));
+    // A lane on its path is held to the path at a corner as at a bend. A bundle needs the full
+    // corner so its inside lane has room to turn, and reaches it at two lanes.
+    return simplify(roundBends(p, bendBudget(st, edges), 3, CORNER_BEND_DEG, CORNER_RADIUS_LANES * st.spacing, BEND_DEVIATION_PX, 2 * CORNER_RADIUS_LANES * widest), SIMPLIFY_TOLERANCE_PX);
 }
 
 /** An edge's centerline in px: bends rounded, re-simplified, and opened at tight folds. */

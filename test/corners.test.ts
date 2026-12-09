@@ -58,6 +58,46 @@ describe('the centerline keeps the corners the data has', () => {
         expect(roundBends(bend, 1.5, 3, 60).length).toBeGreaterThan(bend.length);
     });
 
+    it('holds a corner fillet to a deviation where one is given', () => {
+        // A switchback: out, a 150 degree turn, and back. The full 12 px fillet passes well
+        // inside the turn's vertex.
+        const back: Polyline = [0, 0, 200, 0, 200 - 200 * Math.cos(Math.PI / 6), -200 * Math.sin(Math.PI / 6)];
+        const tip: Polyline = [200, 0];
+        const off = (line: Polyline) => deviation(tip, line);
+        expect(off(roundBends(back, 1.5, 3, 60, 12))).toBeGreaterThan(5);
+        const held = roundBends(back, 1.5, 3, 60, 12, 1.5);
+        expect(off(held)).toBeLessThanOrEqual(1.5 * 1.03);
+        expect(off(held)).toBeGreaterThan(1);
+        // A floor keeps a bundle's corner: at the full radius nothing changes.
+        expect(roundBends(back, 1.5, 3, 60, 12, 1.5, 12)).toEqual(roundBends(back, 1.5, 3, 60, 12));
+        // A hairpin made of close bends, each rounded before the corner is: the legs curve
+        // into the corner, and the fillet is still held.
+        const hairpin: Polyline = [0, 0, 60, 0, 66, -2, 70, -7, 66, -12, 60, -14, 0, -14];
+        const round = roundBends(hairpin, 1.5, 3, 60, 12, 1.5);
+        for (let i = 2; i + 2 < hairpin.length; i += 2) {
+            expect(deviation([hairpin[i], hairpin[i + 1]], round)).toBeLessThanOrEqual(1.5 * 1.2);
+        }
+    });
+
+    it('keeps a single lane on its path at a switchback, and a bundle on its full corner', () => {
+        const zig: [number, number][] = [[-83.2, 42.8], [-83.19, 42.8], [-83.1995, 42.8012]];
+        const sizes = () => ({spacing: 8, width: 6, casingWidth: 1});
+        const tipOff = (features: ReturnType<typeof route>[]) => {
+            const g = buildLineGraph(features, {routeProperty: 'route_id'});
+            orderLanes(g);
+            const w = 512 * Math.pow(2, 16);
+            const node = g.edges[0].coords;
+            // The turn's vertex in px, and the nearest any lane passes it.
+            const tip: Polyline = [node[2] * w, node[3] * w];
+            let best = Infinity;
+            for (const p of layoutAtZoom(g, 16, sizes).paths) best = Math.min(best, deviation(tip, p.coords));
+            return best;
+        };
+        expect(tipOff([route('a', zig)])).toBeLessThanOrEqual(1.5 * 1.05);
+        // Two lanes sit 4 px either side of the line, and the corner keeps its 12 px fillet.
+        expect(tipOff([route('a', zig), route('b', zig)])).toBeGreaterThan(2.5);
+    });
+
     it('keeps a road corner in the drawn lane', () => {
         const g = buildLineGraph([route('a', [[-83.2, 42.8], [-83.19, 42.8], [-83.19, 42.81]])], {routeProperty: 'route_id'});
         orderLanes(g);
