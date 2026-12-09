@@ -667,12 +667,16 @@ function bendBudget(st: ZoomState, edges: number[]): number {
     return Math.max(BEND_DEVIATION_PX, GENERALIZE_PER_OFFSET * widest);
 }
 
-function roundedPx(st: ZoomState, p: Polyline, edges: number[]): Polyline {
+function roundedPx(st: ZoomState, p: Polyline, edges: number[], holdCorners = false): Polyline {
+    const full = CORNER_RADIUS_LANES * st.spacing;
+    if (!holdCorners) return simplify(roundBends(p, bendBudget(st, edges), 3, CORNER_BEND_DEG, full), SIMPLIFY_TOLERANCE_PX);
     let widest = 0;
     for (const edge of edges) widest = Math.max(widest, widestOffset(st, edge));
-    // A lane on its path is held to the path at a corner as at a bend. A bundle needs the full
-    // corner so its inside lane has room to turn, and reaches it at two lanes.
-    return simplify(roundBends(p, bendBudget(st, edges), 3, CORNER_BEND_DEG, CORNER_RADIUS_LANES * st.spacing, BEND_DEVIATION_PX, 2 * CORNER_RADIUS_LANES * widest), SIMPLIFY_TOLERANCE_PX);
+    // Inside an edge, a lane on its path is held to the path at a corner as at a bend. A bundle
+    // needs the full corner so its inside lane has room to turn, and reaches it at two lanes. A
+    // guide across a node keeps the full corner too: the piece is cut at the node, and a tight
+    // turn cut at its tip shows the cut.
+    return simplify(roundBends(p, bendBudget(st, edges), 3, CORNER_BEND_DEG, full, BEND_DEVIATION_PX, 2 * CORNER_RADIUS_LANES * widest), SIMPLIFY_TOLERANCE_PX);
 }
 
 /** An edge's centerline in px: bends rounded, re-simplified, and opened at tight folds. */
@@ -680,7 +684,7 @@ function preparedPx(st: ZoomState, edge: number): Polyline {
     let px = st.preparedPx[edge];
     if (!px) {
         const simple = st.simplePx[edge];
-        px = st.smooth ? roundedPx(st, simple, [edge]) : simple;
+        px = st.smooth ? roundedPx(st, simple, [edge], true) : simple;
         // A merged edge only guides slides, and a single lane overlaps nothing.
         const e = st.graph.edges[edge];
         if (st.openFolds && e.routes.length > 1 && !st.short[edge]) {
