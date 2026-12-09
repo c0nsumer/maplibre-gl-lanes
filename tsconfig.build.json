@@ -7,7 +7,7 @@
     "stripInternal": true,
     "outDir": "dist/types",
     "types": [
-      "node"
+      "geojson"
     ],
     "rootDir": "src"
   },

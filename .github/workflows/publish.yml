@@ -49,6 +49,16 @@ jobs:
                       echo "skip=true" >> "$GITHUB_OUTPUT"
                   fi
 
+            # The bundler example type checks against the declarations in
+            # dist/, as a consumer's project does. It is its own project, so
+            # prepublishOnly does not reach it.
+            - name: Check the declarations as a consumer
+              if: steps.version.outputs.skip != 'true'
+              run: |
+                  corepack pnpm build
+                  corepack pnpm --dir examples/bundler install --frozen-lockfile
+                  corepack pnpm --dir examples/bundler run check
+
             # prepublishOnly runs test, typecheck, lint and build first. A
             # pre-release goes to the `next` dist-tag, so a plain install
             # does not pick it up.

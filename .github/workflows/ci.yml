@@ -1,0 +1,44 @@
+# Runs the checks a commit must pass (see CONTRIBUTING.md) on every push to
+# main and on every pull request, so a break shows before a release is cut.
+name: Check
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+# A newer push to the same branch or pull request replaces the run under way.
+concurrency:
+    group: check-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - run: corepack enable
+
+            - run: corepack pnpm install --frozen-lockfile
+
+            - run: corepack pnpm test
+
+            - run: corepack pnpm typecheck
+
+            - run: corepack pnpm lint
+
+            - run: corepack pnpm build
+
+            # The bundler example is its own project and resolves the plugin
+            # through the published declarations in dist/, as a consumer does.
+            - run: corepack pnpm --dir examples/bundler install --frozen-lockfile
+
+            - run: corepack pnpm --dir examples/bundler run check

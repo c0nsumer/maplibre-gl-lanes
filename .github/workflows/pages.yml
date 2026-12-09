@@ -32,6 +32,16 @@ jobs:
 
             - run: corepack pnpm install --frozen-lockfile
 
+            # The same checks the npm publish runs. Both workflows start on
+            # the release, and neither waits for the other, so without these
+            # the demo could show a version that failed them and never
+            # reached npm.
+            - run: corepack pnpm test
+
+            - run: corepack pnpm typecheck
+
+            - run: corepack pnpm lint
+
             # The library build copies the bundles and MapLibre into
             # demo/public for plain.html. Pages serves the site under the
             # repository name, hence the base.
