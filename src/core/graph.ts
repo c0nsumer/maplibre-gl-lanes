@@ -233,6 +233,19 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
         }
         return e.sig;
     };
+    // On a one-way path a route's flow is what a junction joins its legs by, and one edge holds
+    // one flow per route. So where a route's pieces meet head on, part ways, or one of them is
+    // ridden both ways, the vertex becomes a node, and each piece keeps its own flow.
+    const flowBreaks = (vk: string, e1: ElemEdge, e2: ElemEdge): boolean => {
+        if (!onewayProp || !e1.props || !ONEWAY_VALUES.has(e1.props[onewayProp])) return false;
+        for (const [r, d1] of e1.routes) {
+            const d2 = e2.routes.get(r) ?? 0;
+            const in1 = d1 === 0 ? 0 : (e1.v === vk) === (d1 > 0) ? 1 : -1;
+            const in2 = d2 === 0 ? 0 : (e2.v === vk) === (d2 > 0) ? 1 : -1;
+            if (in1 !== -in2) return true;
+        }
+        return false;
+    };
     const junction = new Map<string, boolean>();
     const isJunction = (vk: string): boolean => {
         let is = junction.get(vk);
@@ -242,7 +255,9 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
                 is = true;
             } else {
                 const [k1, k2] = inc;
-                is = sigOf(elem.get(k1)!) !== sigOf(elem.get(k2)!);
+                const e1 = elem.get(k1)!;
+                const e2 = elem.get(k2)!;
+                is = sigOf(e1) !== sigOf(e2) || flowBreaks(vk, e1, e2);
             }
             junction.set(vk, is);
         }
@@ -293,10 +308,17 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
         }
         const id = edges.length;
         const direction = new Map<string, number>();
-        for (const [r, d] of first.routes) {
+        // A route whose pieces were drawn in different directions along the edge has no one
+        // direction on it: 0, whichever piece the walk met first.
+        for (let i = 0; i < elemKeys.length; i++) {
+            const e = elem.get(elemKeys[i])!;
             // Elementary edges run from the lesser vertex key, not along the walk.
-            const walkForward = first.u === coordsKeys[0];
-            direction.set(r, d === 0 ? 0 : walkForward ? d : -d);
+            const walkForward = e.u === coordsKeys[i];
+            for (const [r, d] of e.routes) {
+                const along = d === 0 ? 0 : walkForward ? d : -d;
+                const prev = direction.get(r);
+                direction.set(r, prev === undefined || prev === along ? along : 0);
+            }
         }
         const edge: GraphEdge = {id, a, b, coords, routes: [...first.routes.keys()].sort(), direction, order: []};
         if (first.props) {

@@ -72,7 +72,9 @@ The rule reads travel from each route's feature coordinate order, not from
 the tag. So on one-way paths, each route's features must run in the
 direction the route travels. (A `-1` tag only marks the path as one-way.
 Reverse such features before passing them in.) The value splits edges
-where it changes, as a `uniformProperties` entry does. It reaches
+where it changes, as a `uniformProperties` entry does. A one-way edge also
+ends where a route's features meet head on or part ways, so each edge has
+one flow. It reaches
 `GraphEdge.properties` only if it is also named in `uniformProperties`.
 The result is kept on the edges, so `filterGraph` keeps it too.
 

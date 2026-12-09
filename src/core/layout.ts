@@ -1301,7 +1301,8 @@ function splitAtNodes(st: ZoomState, route: string, coords: Polyline, anchors: P
         const e = g.edges[step.edge];
         return {
             route, look: lookOf(st, e, route), coords: c, anchors: a, kind: 'connector',
-            travel: (travelSign(e.direction.get(route)) * (step.forward ? 1 : -1)) as 1 | -1 | 0,
+            // `|| 0`: no direction walked backward is still 0, not the -0 the product gives.
+            travel: (travelSign(e.direction.get(route)) * (step.forward ? 1 : -1) || 0) as 1 | -1 | 0,
             startDistance: 0, edge: step.edge, node, between,
         };
     });

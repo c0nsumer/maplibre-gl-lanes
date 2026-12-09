@@ -130,3 +130,47 @@ describe('a one-way loop back to its own node', () => {
         expect(pairs).toEqual([1, 1]);
     });
 });
+
+describe('pieces of one route that meet with no other route there', () => {
+    const east: [number, number] = [0.01, 0];
+    const west: [number, number] = [-0.01, 0];
+    const mid: [number, number] = [0, 0];
+    const dirs = (fs: ReturnType<typeof line>[], opts = {}) =>
+        buildLineGraph(fs, opts).edges.map((e) => `${e.direction.get('R')}${e.oneway ? ' one-way' : ''}`).sort();
+
+    it('become two edges where one-way pieces meet head on, each with its own flow', () => {
+        const fs = [line('R', [east, mid], 'yes'), line('R', [west, mid], 'yes')];
+        for (const order of [fs, [...fs].reverse()]) {
+            const g = buildLineGraph(order, {onewayProperty: 'oneway'});
+            expect(g.edges).toHaveLength(2);
+            // Each edge flows into the shared node.
+            const node = g.nodes.find((n) => n.ports.length === 2)!;
+            for (const p of node.ports) expect(g.edges[p.edge].direction.get('R')).toBe(p.end === 'b' ? 1 : -1);
+            // And the route is still one chain through it.
+            expect(g.chains.get('R')).toHaveLength(1);
+        }
+    });
+
+    it('stay one edge where a one-way route rides straight through', () => {
+        const fs = [line('R', [east, mid], 'yes'), line('R', [mid, west], 'yes')];
+        expect(dirs(fs, {onewayProperty: 'oneway'})).toHaveLength(1);
+    });
+
+    it('stay one edge off one-way paths, with no direction, whatever the feature order', () => {
+        const fs = [line('R', [east, mid], 'no'), line('R', [west, mid], 'no')];
+        for (const opts of [{}, {onewayProperty: 'oneway'}]) {
+            expect(dirs(fs, opts)).toEqual(['0']);
+            expect(dirs([...fs].reverse(), opts)).toEqual(['0']);
+        }
+        // Without the option a one-way tag is only a property.
+        const tagged = [line('R', [east, mid], 'yes'), line('R', [west, mid], 'yes')];
+        expect(dirs(tagged)).toEqual(['0']);
+    });
+
+    it('keep a direction where every piece is drawn the same way', () => {
+        const fs = [line('R', [east, mid], 'no'), line('R', [mid, west], 'no')];
+        const got = dirs(fs);
+        expect(got).toHaveLength(1);
+        expect(['1', '-1']).toContain(got[0]);
+    });
+});
