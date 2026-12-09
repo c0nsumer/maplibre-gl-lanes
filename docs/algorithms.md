@@ -190,7 +190,9 @@ chapter 6]:
   enters it. A route whose every edge has merged, or a chain joined to
   the rest of its route only through merged edges, is drawn as one such
   piece on its own, sliding from the lane it would hold on its first edge
-  to the lane on its last. A route that forks inside the merged junction
+  to the lane on its last. A route that crosses the junction by two ways
+  between the same two lanes, a short path and a shorter one beside it,
+  gets a piece for each, both joined to those lanes. A route that forks inside the merged junction
   crosses one merged edge on two pieces. Each of those slides by way of
   the lane the route holds on that edge, so the two share one line across
   it and the route stays one lane wide. Left alone, the cut-backs and lane-change

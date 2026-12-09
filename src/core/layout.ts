@@ -551,6 +551,7 @@ function planJunction(st: ZoomState, ji: number): {groups: ConnGroup[]; tails: T
     const j = st.junctions[ji];
     const byKey = new Map<string, ConnGroup>();
     const groups: ConnGroup[] = [];
+    const keyed = new Map<number, number>();
     for (const t of j.transitions) {
         const pu = j.ports[t.u];
         const pv = j.ports[t.v];
@@ -563,10 +564,13 @@ function planJunction(st: ZoomState, ji: number): {groups: ConnGroup[]; tails: T
             byKey.set(key, grp);
             groups.push(grp);
         }
-        grp.members.push({
-            route: t.route, key: connKey(st, t.route, pu.edge, pu.end, pv.edge, pv.end), pu, pv,
-            lateral, lateralOut, via: t.via,
-        });
+        // Two ways between the same two edge ends are two connectors: the second's key is moved
+        // past every key `connKey` can give.
+        let own = connKey(st, t.route, pu.edge, pu.end, pv.edge, pv.end);
+        const again = keyed.get(own) ?? 0;
+        keyed.set(own, again + 1);
+        if (again) own += again * 4 * st.graph.edges.length * st.graph.edges.length * st.routeCount;
+        grp.members.push({route: t.route, key: own, pu, pv, lateral, lateralOut, via: t.via});
     }
     // Forks inside the junction: one route on two connectors over one merged edge.
     const crossings = new Map<string, ConnMember[]>();
@@ -1507,6 +1511,14 @@ function buildJunctions(g: LineGraph, short: Uint8Array, edgeLen: Float64Array, 
     };
     // A crossing is met from both of its drawn ends and kept once.
     const lifted = new Map<string, {index: number; length: number}>();
+    // The longer ways between two ports a shorter way already joins (see the islands below).
+    const spare: {j: Junction; crossing: JunctionTransition}[] = [];
+    // One way and the same way walked from its other end read alike.
+    const wayOf = (via: {edge: number}[]) => {
+        const there = via.map((w) => w.edge).join(',');
+        const back = via.map((w) => w.edge).reverse().join(',');
+        return there < back ? there : back;
+    };
     const tailsSeen = new Set<string>();
     for (const node of g.nodes) {
         const j = junctionOf[node.id];
@@ -1548,9 +1560,14 @@ function buildJunctions(g: LineGraph, short: Uint8Array, edgeLen: Float64Array, 
                 const crossing = inward ? {route: t.route, u: here, v: there, via} : {route: t.route, u: there, v: here, via};
                 const known = lifted.get(key);
                 if (known) {
+                    const kept = j.transitions[known.index];
+                    if (wayOf(kept.via) === wayOf(via)) continue;
                     if (length < known.length) {
+                        spare.push({j, crossing: kept});
                         j.transitions[known.index] = crossing;
                         known.length = length;
+                    } else {
+                        spare.push({j, crossing});
                     }
                     continue;
                 }
@@ -1630,7 +1647,21 @@ function buildJunctions(g: LineGraph, short: Uint8Array, edgeLen: Float64Array, 
                 if (u >= 0 && v >= 0 && u !== v) j.transitions.push({route, u, v, via: run});
                 else if (u >= 0) j.tails.push({route, port: u, side: 'end', edges: run});
                 else if (v >= 0) j.tails.push({route, port: v, side: 'start', edges: run});
-                else j.islands.push({route, steps: run});
+                else {
+                    // A route can cross a junction between the same two ports by two ways: a
+                    // short path and a shorter one beside it, both merged. The shorter is the
+                    // crossing, and the other has no port of its own to start from. It joins
+                    // the same two lanes, so it is a second crossing, not a piece drawn alone
+                    // with its ends at the nodes and off the lanes.
+                    const other = spare.find((s) => s.j === j && s.crossing.route === route
+                        && run.every((step) => s.crossing.via.some((v) => v.edge === step.edge)));
+                    if (other) {
+                        for (const v of other.crossing.via) covered[v.edge * R + r] = 1;
+                        j.transitions.push(other.crossing);
+                    } else {
+                        j.islands.push({route, steps: run});
+                    }
+                }
                 i = k - 1;
             }
         }
