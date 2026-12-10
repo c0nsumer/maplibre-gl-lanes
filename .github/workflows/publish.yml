@@ -51,12 +51,14 @@ jobs:
 
             # The bundler example type checks against the declarations in
             # dist/, as a consumer's project does. It is its own project, so
-            # prepublishOnly does not reach it.
+            # prepublishOnly does not reach it. Its lockfile is not committed,
+            # because its `file:../..` dependency makes one that only holds on
+            # the machine that wrote it.
             - name: Check the declarations as a consumer
               if: steps.version.outputs.skip != 'true'
               run: |
                   corepack pnpm build
-                  corepack pnpm --dir examples/bundler install --frozen-lockfile
+                  corepack pnpm --dir examples/bundler install --no-frozen-lockfile
                   corepack pnpm --dir examples/bundler run check
 
             # prepublishOnly runs test, typecheck, lint and build first. A

@@ -39,6 +39,8 @@ jobs:
 
             # The bundler example is its own project and resolves the plugin
             # through the published declarations in dist/, as a consumer does.
-            - run: corepack pnpm --dir examples/bundler install --frozen-lockfile
+            # The example's lockfile is not committed: its `file:../..`
+            # dependency makes one that only holds on the machine that wrote it.
+            - run: corepack pnpm --dir examples/bundler install --no-frozen-lockfile
 
             - run: corepack pnpm --dir examples/bundler run check
