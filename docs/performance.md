@@ -30,10 +30,10 @@ one route and are the only ones the lane ordering has to decide.
 
 | Step | RAMBA | MFO | example |
 |---|---|---|---|
-| Build the line graph | 41 ms | 27 ms | 7 ms |
-| Order the lanes (median of 5 seeds) | 86 ms | 14 ms | 5 ms |
+| Build the line graph | 42 ms | 31 ms | 9 ms |
+| Order the lanes (median of 5 seeds) | 83 ms | 14 ms | 5 ms |
 | Stable-lane baselines | 1 ms | under 1 ms | under 1 ms |
-| Seeded re-order after hiding the busiest route | 90 ms | 11 ms | 3 ms |
+| Seeded re-order after hiding the busiest route | 88 ms | 11 ms | 3 ms |
 
 The ordering runs in a Web Worker by default, so the map stays
 interactive while it runs, and the lanes appear when it finishes. Its
@@ -91,19 +91,19 @@ RAMBA:
 
 | Zoom | Full layout | Path vertices | Merged edges | Mesh build | Mesh vertices | Mesh size | Culled layout, phone view |
 |---|---|---|---|---|---|---|---|
-| 12 | 22 ms | 7500 | 197 | 6 ms | 36974 | 1.8 MB | 23 ms, 295 of 492 edges |
-| 14 | 25 ms | 16286 | 71 | 8 ms | 63853 | 3.1 MB | 19 ms, 310 of 492 edges |
-| 16 | 29 ms | 32149 | 9 | 12 ms | 101057 | 4.9 MB | 6 ms, 49 of 492 edges |
-| 18 | 33 ms | 56221 | 1 | 19 ms | 149814 | 7.3 MB | 2 ms, 12 of 492 edges |
+| 12 | 24 ms | 7562 | 197 | 5 ms | 37081 | 1.8 MB | 25 ms, 295 of 492 edges |
+| 14 | 24 ms | 16395 | 71 | 8 ms | 64082 | 3.1 MB | 19 ms, 310 of 492 edges |
+| 16 | 33 ms | 32222 | 9 | 12 ms | 101216 | 4.9 MB | 6 ms, 49 of 492 edges |
+| 18 | 34 ms | 55865 | 1 | 19 ms | 149115 | 7.3 MB | 2 ms, 12 of 492 edges |
 
 MFO:
 
 | Zoom | Full layout | Path vertices | Merged edges | Mesh build | Mesh vertices | Mesh size | Culled layout, phone view |
 |---|---|---|---|---|---|---|---|
-| 12 | 8 ms | 5329 | 7 | 2 ms | 16465 | 0.8 MB | 7 ms, 36 of 43 edges |
-| 14 | 14 ms | 12616 | 1 | 4 ms | 31514 | 1.5 MB | 1 ms, 4 of 43 edges |
-| 16 | 21 ms | 27135 | 1 | 7 ms | 60070 | 3.0 MB | 1 ms, 4 of 43 edges |
-| 18 | 34 ms | 54593 | 0 | 14 ms | 115091 | 5.7 MB | under 1 ms, 0 of 43 edges |
+| 12 | 8 ms | 5333 | 7 | 2 ms | 16473 | 0.8 MB | 8 ms, 36 of 43 edges |
+| 14 | 15 ms | 12619 | 1 | 4 ms | 31520 | 1.5 MB | 1 ms, 4 of 43 edges |
+| 16 | 22 ms | 27115 | 1 | 7 ms | 60044 | 3.0 MB | 1 ms, 4 of 43 edges |
+| 18 | 35 ms | 54531 | 0 | 15 ms | 114980 | 5.7 MB | under 1 ms, 0 of 43 edges |
 
 MFO is a small network of dense lines, so at z12 the phone view holds
 almost all of it and the culled build is the full one. The example
@@ -135,13 +135,13 @@ build per rebuild, in Node.js on the desktop machine:
 
 | Pan | Rebuilds | Total, no cache | Total, cached | Median, no cache | Median, cached |
 |---|---|---|---|---|---|
-| At z15 | 92 | 732 ms | 146 ms | 6.6 ms | 0.7 ms |
-| At z16 | 360 | 1177 ms | 129 ms | 3.0 ms | 0.1 ms |
-| Zooming from z15 to z16 while panning | 143 | 626 ms | 624 ms | 3.5 ms | 3.6 ms |
+| At z15 | 92 | 754 ms | 149 ms | 6.9 ms | 0.7 ms |
+| At z16 | 360 | 1018 ms | 130 ms | 2.5 ms | 0.1 ms |
+| Zooming from z15 to z16 while panning | 143 | 555 ms | 591 ms | 3.1 ms | 3.2 ms |
 
 "No cache" rebuilds everything on every pan, which is what the layer did
 before it kept its per-zoom work (`--no-cache` on the benchmark). At z15
-the cache takes the worst rebuild of the pan from 22 ms to 11 ms, and the
+the cache takes the worst rebuild of the pan from 22 ms to 12 ms, and the
 90th percentile from 16 ms to 4 ms.
 
 The third row moves the zoom as it pans, so almost every rebuild starts

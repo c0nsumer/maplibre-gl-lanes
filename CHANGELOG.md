@@ -3,6 +3,58 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- A single lane holds a sharp corner to its path. A bend over 60 degrees
+  was rounded by a fillet sized for a bundle, which moved a lone lane up
+  to ~4 px inside the corner and could skip a narrow spur altogether. The
+  lane now stays within 1.5 px of the path's vertex there, as it does at a
+  gentle bend, so a marker drawn on the path sits on the lane. Bundles of
+  two or more lanes, and turns across a node, keep the full corner. Every
+  map with sharp bends on single lanes draws a little differently.
+- `buildLineGraph` throws a `RangeError` if `snapDegrees` is not a number
+  above 0. At 0 the graph came out broken or empty with no error.
+- `LaneLayer` throws a `TypeError` if `opacity`, `dashFade`, or `restDelay`
+  is NaN, in the constructor and the setters. The lanes vanished with no
+  error before. `setGraph` checks its argument as the constructor does.
+- With `onewayProperty` set, an edge on a one-way path ends where a
+  route's features meet head on or part ways, so each edge has one flow.
+- A route whose merged pieces were drawn in opposite directions reports
+  direction `0` on that edge. It reported the direction of whichever
+  piece came first in the input.
+
+### Fixed
+
+- Where a route crosses a junction of merged edges by two short paths
+  side by side, both are joined to the route's lanes. The longer one was
+  drawn alone, as a stub a few pixels off the route.
+- A one-way loop that leaves a node and returns to it is walked the way
+  it flows. Its connectors could report travel against the loop.
+- With `restBuild` on, a zoom that came to rest while a worker build was
+  in flight gets its rest build. The map could stay on a mesh laid out
+  for another zoom, with `restBuildPending()` false.
+- A layer added again after `setStyle` or `map.remove` releases what its
+  first add held. The mesh on screen froze.
+- A dash fade under way keeps running if `setDashFade(0)` is called
+  during it.
+- On the globe, lane widths and spacing stay in pixels away from the
+  map's center latitude. They were drawn too wide.
+- On the globe with `cullMargin: 0`, the layer draws when a pole is in
+  view. It drew nothing.
+- The lanes keep their place in the depth order after 3D terrain is
+  turned on and off again.
+- `filterGraph` on a few routes of a much wider graph no longer costs
+  precision at high zoom.
+- `rgb()` and `rgba()` colors with a channel that is not a number are
+  resolved as CSS would, in place of drawing a wrong color or nothing.
+- The composite program's shaders are deleted once it is linked.
+- The demo and the highlight example put route and trail names into the
+  page as text, so a name holding markup or `&` no longer breaks the popup.
+- `scripts/serve-examples.mjs` listens on 127.0.0.1 unless `HOST` says
+  otherwise, and answers a malformed URL with a 400 in place of exiting.
+
 ## 1.7.0 - 2026-11-15
 
 ### Added
