@@ -161,8 +161,11 @@ move with the viewport, and that builds every piece of the route. With
 all 14 RAMBA routes dashed (`--dashed 14` on the benchmark), the median
 rebuild of the third row goes from 3.6 ms to 14.3 ms and the 90th
 percentile from 8.2 ms to 23.4 ms. With the first 4 of the 14 dashed, the
-median is 7.6 ms. The pan rows do not change: the phase is kept with the
-zoom.
+median is 7.6 ms. The phase is kept with the zoom, so it adds nothing to
+the pan rows. A dashed route with no `dashColor` does add to them: its
+mesh also holds where each piece ends, so that a dash can end in its own
+shape. With all 14 dashed, the median cached rebuild of both pan rows is
+about three times the undashed one.
 
 ## Off the render thread
 
