@@ -196,6 +196,7 @@ export function handleLayoutRequest(req: LayoutRequest): LayoutResponse {
         unitsPerMercator: s.unitsPerMercator,
         drawOrder: layout.drawOrder,
         width: req.style.width,
+        casingWidth: req.style.casingWidth,
         cache: s.meshCache,
     });
     const t2 = performance.now();

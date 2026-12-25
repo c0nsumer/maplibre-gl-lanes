@@ -127,7 +127,8 @@ and [`line-cap`](https://maplibre.org/maplibre-style-spec/layers/#line-cap):
 dash the ends that `line-cap` gives a dashed line. It shapes dashes only:
 the ends of a solid lane are always round. A dash length of 0 draws dots,
 so `[0, 2]` is a dotted route. `dashColor` fills the gaps, which makes a
-two-color pattern.
+two-color pattern. Without it the gaps are open, and each dash or dot
+carries its own casing.
 
 To draw by the path instead of by the route, for example by a difficulty grade,
 give the layer a `laneStyle` callback. It runs for every edge and route,

@@ -9,7 +9,7 @@ import {readFileSync} from 'node:fs';
 import {buildLineGraph} from '../src/core/graph';
 import {orderLanes} from '../src/core/order';
 import {layoutAtZoom} from '../src/core/layout';
-import {tessellate, FLOATS_PER_VERTEX} from '../src/render/tessellate';
+import {tessellate, FLOATS_PER_VERTEX, vertexAlong} from '../src/render/tessellate';
 import {alongFromSource} from '../src/render/fade';
 import {LaneLayer, type LaneRenderArgs, type LaneBuildInfo} from '../src/render/layer';
 import {toTransfer} from '../src/core/serialize';
@@ -30,7 +30,7 @@ const UPM = 8192 * 2 ** tz;
 
 function build(zoom: number) {
     const layout = layoutAtZoom(graph, zoom, sizes);
-    const mesh = tessellate(layout.paths, {scale: layout.scale, origin: ORIGIN, unitsPerMercator: UPM, drawOrder: layout.drawOrder, width: 6});
+    const mesh = tessellate(layout.paths, {scale: layout.scale, origin: ORIGIN, unitsPerMercator: UPM, drawOrder: layout.drawOrder, width: 6, casingWidth: sizes().casingWidth});
     return {layout, mesh, source: {paths: layout.paths, zoom, scale: layout.scale, width: 6}};
 }
 
@@ -51,7 +51,8 @@ describe('the last build\'s phase, read into a new mesh', () => {
         const vs = dashedVertices(mesh);
         let off = 0;
         for (const v of vs) {
-            const own = mesh.vertices[v * FLOATS_PER_VERTEX + 8];
+            // Near an end a vertex stores its end's distance; its own is that less the code.
+            const own = vertexAlong(mesh.vertices, v * FLOATS_PER_VERTEX);
             if (along[v * 2 + 1] !== 1 || Math.abs(along[v * 2] - own) > 0.5) off++;
         }
         // Where pieces of one route overlap at a seam either may answer; both agree there.
@@ -66,7 +67,7 @@ describe('the last build\'s phase, read into a new mesh', () => {
         const found = vs.filter((v) => along[v * 2 + 1] === 1);
         expect(found.length / vs.length).toBeGreaterThan(0.95);
         // Half a zoom out, the same ground is about 2^-0.5 as many pixels along.
-        const ratios = found.map((v) => along[v * 2] / mesh.vertices[v * FLOATS_PER_VERTEX + 8]).filter((r) => isFinite(r) && r > 0).sort((a, b) => a - b);
+        const ratios = found.map((v) => along[v * 2] / vertexAlong(mesh.vertices, v * FLOATS_PER_VERTEX)).filter((r) => isFinite(r) && r > 0).sort((a, b) => a - b);
         expect(ratios[Math.floor(ratios.length / 2)]).toBeCloseTo(Math.SQRT1_2, 1);
     });
 

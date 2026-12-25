@@ -271,7 +271,7 @@ survives, and every zoom filters that ranking instead of simplifying again.
 The renderer is this project's own, modeled on MapLibre GL JS's line
 layer [6]: triangle strips whose width is applied in the vertex shader from
 a per-vertex extrude vector, with anti-aliasing computed from a unit normal
-in the fragment shader. Three additions:
+in the fragment shader. It adds:
 
 - Each vertex stores a ground anchor plus a pixel-space vector, so a mesh
   built for one zoom stays pixel-exact at nearby zooms and rebuilds are
@@ -279,9 +279,16 @@ in the fragment shader. Three additions:
   above, and the map draws the mesh it has until the new one arrives.
 - MapLibre's projection shader prelude is compiled in, so the same mesh
   renders under mercator and globe projections.
+- The fragment shader is compiled in variants: one with no dash pattern,
+  one with a pattern, one that also reads the ends of a dashed lane with
+  open gaps, and the last two again with the previous build's pattern for a
+  dash fade. Each draw binds the smallest variant that serves it. A
+  software rasterizer that shades several pixels at a time runs both sides
+  of a branch, so in a single program every solid lane paid for the
+  pattern code. A program is compiled when a frame first needs it.
 - A translucent casing is blended once per pixel. Every lane draws its
   casing as a ribbon under its fill, so casings overlap: along the seam
-  between adjacent lanes, and where one path's round cap lies over the
+  between adjacent lanes, and where one path's end cap lies over the
   next path's casing. Blended twice, a translucent casing reads stronger
   there than on the outside of the bundle. The layer keeps a mark per pixel
   that says a casing is showing. A casing draws only where the mark is not
@@ -296,7 +303,7 @@ in the fragment shader. Three additions:
   MapLibre keeps tile clipping masks that a custom layer has no way to
   invalidate.
 - A translucent fill is blended once per pixel too. A route's pieces
-  overlap at every joint, in their round caps and joins, so a dimmed lane
+  overlap at every joint, in their caps and joins, so a dimmed lane
   would show a bright spot at each one. The fill keeps a second mark,
   nearer than the casing's, and clears it once the route is drawn. Lanes of
   different routes still blend where they cross. On a two-color dashed
@@ -320,6 +327,77 @@ the route, with the phase carried through junctions. Dots are geometry
 instead, one quad per dot at the same positions along the route. A dot
 computed per fragment is only a disc where the ribbon is straight.
 
+A dash or dot with no color between it and the next is cased in its own
+shape: the casing pass is cut to the same pattern as the fill. A round
+dash and a dot grow with the casing's wider ribbon. A butt or square dash
+is also lengthened by the casing width at each end, or its casing would
+stop flush with the dash and cover only its sides.
+
+A dashed lane with open gaps ends as its dashes do. A round cap drawn as a
+fan has one distance along the route over its whole area, so it would fill
+with whatever the pattern holds at that one point. Instead the cap is a
+quad, and the vertices of the cap and of the path near the end carry their
+place from the end where a normal would be. They also all give the end's
+distance along the route as their own. So the fragment shader knows where
+the end falls in the pattern, the same for every fragment, and how far each
+fragment lies from it.
+
+Lane pieces meet end to end at every junction. Pieces of one look of a
+route that meet at a point, where the route's distance runs on from one to
+the other, carry one pattern and form a run. The two outer ends of a run
+are where the pattern stops: the end of the route, or the point where the
+lane's look changes. Ends that meet where the distance does not run on, as
+where a loop closes on its start, are two such ends. Where a route forks,
+each branch forms a run of its own with the pieces before the fork, so a
+branch that ends just inside a dash leaves that dash out while the other
+branch draws it.
+
+At some forks two branches leave the end of one lane along the same line
+before they part, and the route's distance runs down one branch and up the
+other. Their patterns do not fit each other there. Each branch would draw
+its own dashes over ground the other also covers, and two dashes that
+overlap at an angle show as one shape with odd corners. So the branch that
+the distance does not carry on into from the lane gives way. Its pattern
+starts a short way inside its end, beyond the last point at which one of
+its dashes would touch a dash of another branch or of the lane. Two dashes
+touch where their fills come within one casing width of each other. A dash
+that start cuts is closed there, as at any end. Only the pattern gives way:
+the lane keeps its geometry, so a highlight's solid passes and a hit test
+are whole. The start lies at most about half a lane width less than the
+ribbon's coded stretch from the fork (18 px for a 7 px lane), and nothing
+further along the branches is read. If both branches carry the distance
+on, their dashes fall at the same places and part as the branches do, and
+neither gives way. This step is not from the cited papers; it was worked
+out for this project.
+
+Which dashes a run draws is decided when the mesh is built, once per dash.
+A dash is drawn if enough of it lies between the run's two ends: half a
+lane width, or half the dash for a shorter dash. Less than that would be a
+sliver of casing. A dash an outer end cuts is closed there in its own
+shape, casing included. A dash that would begin past the end is not begun,
+so none of its cap or casing reaches back in.
+
+The shader does not decide this, because it cannot do so consistently. A
+fragment knows one end of its piece, and a value interpolated across a
+triangle differs in its last bits from the same value in the next
+triangle, more so on a long route, on a pitched map, or on the globe. A
+choice made by comparing such a value with a threshold flips from pixel to
+pixel wherever the two are nearly equal. So the tessellator passes the
+decision in the vertices as small whole numbers, which survive the
+interpolation exactly. They tell the shader which point of each dash to
+compare with which threshold, and the two are chosen so that no dash has
+that point near the threshold: the middle of a dash against an end that
+falls in a gap, the inner end of a dash against an end that cuts it, and
+the middle of a gap as the limit toward the run's other end. At a joint
+inside a run both pieces know the dashes on both sides of it, since a
+dash's cap and casing reach across. Each piece draws up to half a pixel
+past the joint, so no seam shows where the two meet at an angle.
+
+No vertex is added to the path for this, except in the straight run of a
+segment that reaches from near an end to more than 72 px from it. The cut
+is at least 12 px from the vertex nearer the end and 16 px from the other.
+A lane with a `dashColor` keeps round fan caps, since its gaps are filled.
+
 A dash fade dissolves the pattern of the last build into the new one. It
 uses the new mesh alone. Each vertex of a dashed lane gets a second
 distance along, read from the nearest point on the last build's lane of
@@ -328,7 +406,10 @@ small tie-breakers settle where passes of a route cross, or meet at a loop
 seam with distances far apart: a penalty for a segment running across the
 vertex's line, and one per pixel between the segment's distance along and
 the one expected from the vertex's own. The fragment shader computes both
-patterns and mixes them over the fade. Dots are drawn as ribbon-cut dots
+patterns and mixes them over the fade. The decisions in the vertices are
+for the new pattern only. Of the last build's pattern, every dash that
+reaches inside an end is drawn, closed where the pattern stops, so a dash
+that build left out shows as a sliver for the length of the fade. Dots are drawn as ribbon-cut dots
 for the length of a fade, since a quad can't carry two positions. The
 mixing is the idea behind MapLibre's own dash cross-fade between zooms.
 The phase read is not from the cited papers and was worked out for this

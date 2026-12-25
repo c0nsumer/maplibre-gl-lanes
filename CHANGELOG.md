@@ -3,6 +3,52 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- A dashed lane with no `dashColor` is cased dash by dash, as a dotted
+  lane is cased dot by dot. The casing runs along the sides and across the
+  ends of each dash, for every `dashCap`, and the gaps stay open to the
+  map. The solid casing that ran under the whole pattern showed through
+  the gaps as a line. The casing takes its width from each end of the gap,
+  so the dashes keep their length. If the gap between two dashes, caps
+  included, is no wider than two casing widths, the casing closes it. A
+  lane with a `dashColor` keeps its solid casing. With an opaque casing
+  and layer, setting `dashColor` to the casing color brings the solid line
+  back. With a translucent one it does not: the gaps come out darker than
+  the casing's rim. Every one-color dashed lane with a casing draws
+  differently.
+- The leading end of a butt or square dash has the same soft edge as its
+  trailing end. It was cut half a pixel harder.
+- The fragment shader is compiled in variants, and a draw binds the
+  smallest one that serves it, so a solid lane no longer runs the dash
+  pattern's code. This matters on a software rasterizer, which runs both
+  sides of a shader branch. Up to five programs are compiled per
+  projection, each when a frame first needs it, where there was one.
+
+### Fixed
+
+- `dashCap: 'square'` draws square caps. Each end of a dash reaches half
+  a lane width into the gap, as MapLibre's `line-cap` does and as
+  `'round'` already did. It drew the same as `'butt'` before. A square
+  dash is now one lane width longer and its gap one lane width shorter,
+  so a gap of one lane width or less closes. To keep the old look, use
+  `'butt'`.
+- A dashed lane with open gaps ends as its dashes do. Where a route ends,
+  or one piece of it meets the next at a junction, the lane drew a round
+  cap in whatever the pattern held at that point: a round bulge past a butt
+  dash, or half a dash at the very start of a route. The pattern now runs
+  through a junction with no cap. Where it stops, at the end of a route or
+  where the lane's look changes, a dash the end cuts is closed there in its
+  own shape, with its casing. A dash that would begin past the end is not
+  drawn, and neither is one with less than half a lane width inside the
+  end. A lane with a `dashColor` keeps its round caps.
+- Where a dashed route with open gaps forks and two branches leave the
+  fork along the same line, the pattern of the branch that turns off
+  starts beyond the point where its dashes would touch a dash of the
+  other branch. The two branches each drew a dash on the same ground, and
+  the pair showed as one misshapen dash.
 ## 1.8.0 - 2026-12-09
 
 ### Changed

@@ -89,7 +89,7 @@ async function main() {
     Object.assign(routesMeta['13213211'] ?? {}, {dash: [0, 2] as [number, number]});
     // Dashes take `color`, gaps take `dashColor`.
     Object.assign(routesMeta['15258749'] ?? {}, {color: 'red', dash: [2, 2] as [number, number], dashColor: 'silver', dashCap: 'round' as const});
-    Object.assign(routesMeta['15258750'] ?? {}, {color: 'navy', dash: [2, 1] as [number, number], dashColor: 'silver', dashCap: 'square' as const});
+    Object.assign(routesMeta['15258750'] ?? {}, {color: 'navy', dash: [2, 2] as [number, number], dashColor: 'silver', dashCap: 'square' as const});
     Object.assign(routesMeta['15260960'] ?? {}, {color: 'gray', dash: [1, 1] as [number, number], dashColor: 'yellow'});
     // Summer mode (default) hides the winter-only relations; ?season=winter shows everything.
     const winterOnly = new Set(['15258749', '15258750', '15260960', '12426672']);

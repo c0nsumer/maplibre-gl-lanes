@@ -12,7 +12,7 @@ import {toTransfer, unpackPaths} from '../core/serialize.js';
 import {nextRequestId, sendToWorker} from '../core/worker-client.js';
 import type {LayoutRequest, LayoutResponse} from '../worker/lanes.worker.js';
 import type {Bounds} from '../core/geometry.js';
-import {tessellate, parseColor, splitRanges, TessellateCache, FLOATS_PER_VERTEX, type Mesh} from './tessellate.js';
+import {tessellate, parseColor, splitRanges, TessellateCache, FLOATS_PER_VERTEX, END_STEP, END_CAP, END_CAP_SPAN, END_RIBBON, END_ACROSS, END_LIMIT_ZERO, END_NO_LIMIT, cutsDashes, type Mesh} from './tessellate.js';
 import {alongFromSource} from './fade.js';
 
 // Comments stay out of the shader strings, which ship as written.
@@ -49,20 +49,41 @@ void main() {
 }`;
 
 /**
+ * The fragment shader is compiled several ways (see `ShaderKind`): `DASH` adds the pattern,
+ * `ENDS` the ends of a look with open gaps as well, and `FADE` the last build's pattern.
+ *
  * - `u_override`: rgba; a < 0 means use the vertex color.
  * - `u_dash`: dash and gap length, px at the layout zoom; y <= 0 disables, x == 0 draws round dots.
- * - `u_cap`: dash ends, 0 butt or square, 1 round. Round caps reach into the gap, so a neighbor
- *   period's cap may be the nearest.
+ * - `u_cap`: dash ends, 0 butt, CAP_SQUARE square, 1 round. Round caps reach into the gap, so
+ *   a neighbor period's cap may be the nearest. Butt and square differ only in a solid pass
+ *   over an end cap of the path, which is square for square and round for the rest.
+ * - `u_dash_grow`: how far a butt or square dash reaches past each of its ends, screen px. Half
+ *   the lane width for a square cap, as a round cap reaches; plus the casing width in the casing
+ *   pass of a dash cased in its own shape. A round dash needs neither, since its cap and its
+ *   casing both grow with `u_outset`.
  * - `u_along_scale`: layout pixels to screen pixels, for the distance along the line.
  * - `u_cover`: which fragments are kept, by coverage (see `COVER_ALL` and the rest).
  * - `u_dash_old`, `u_along_scale_old`: the last build's dash, read at `a_along_old.x`, for a
  *   fade; `u_fade` is how far it has gone, 1 when none is under way.
  */
 const FRAGMENT_SHADER_BODY = `
+#ifdef ENDS
+const float END_STEP = ${END_STEP.toFixed(1)};
+const float END_CAP = ${END_CAP.toFixed(1)};
+const float END_CAP_SPAN = ${END_CAP_SPAN.toFixed(1)};
+const float END_RIBBON = ${END_RIBBON.toFixed(1)};
+const float END_ACROSS = ${END_ACROSS.toFixed(1)};
+const float END_LIMIT_ZERO = ${END_LIMIT_ZERO.toFixed(1)};
+const float END_NO_LIMIT = ${END_NO_LIMIT.toFixed(1)};
+#endif
 in vec2 v_normal;
 in vec4 v_color;
+#ifdef DASH
 in float v_along;
+#endif
+#ifdef FADE
 in vec2 v_along_old;
+#endif
 in float v_depth;
 uniform float u_outset;
 uniform float u_blur;
@@ -70,49 +91,157 @@ uniform vec4 u_override;
 uniform float u_opacity;
 uniform vec2 u_dash;
 uniform float u_cap;
+uniform float u_dash_grow;
 uniform float u_along_scale;
 uniform float u_cover;
 uniform vec2 u_dash_old;
 uniform float u_along_scale_old;
 uniform float u_fade;
 out vec4 fragColor;
-// The coverage of one dash pattern, from the edge coverage across the lane.
-float dashed(float base, float along, vec2 dash, float scale, float dist) {
+#ifdef DASH
+// The coverage of one dash pattern, from the edge coverage across the lane. at is a distance
+// along the route and the fragment lies past px beyond it, the way side says the distance runs.
+// For a fragment near an end of its piece (see END_STEP in tessellate.ts), at is the end and
+// side points out of the piece; end says which dashes are drawn there: one whose point at the
+// share x of its length, from its inner end, lies no further out than w and whose middle lies no
+// further in than y; z is where a cut dash is closed. For any other fragment, past is 0 and
+// end.x is negative.
+float dashed(float base, float at, float past, float side, vec4 end, vec2 dash, float scale, float dist) {
     if (dash.x > 0.0) {
         float period = dash.x + dash.y;
-        float t = mod(along, period);
-        if (u_cap < 0.5) {
-            float edge = min(t, dash.x - t) * scale;
-            return base * clamp(edge / u_blur + 0.5, 0.0, 1.0);
-        }
+        // Counted from at alone, which a piece's end holds the same for every fragment, in a
+        // frame that points out of the piece: w is 0 at the end and negative inside.
+        float phase = mod(at, period);
+        float w = past / scale;
+        float first = floor((phase + side * w) / period);
         float r = u_outset - 0.5 * u_blur;
-        float best = 1e9;
-        for (int k = -1; k <= 1; k++) {
-            float tk = t - float(k) * period;
-            float c = clamp(tk, 0.0, dash.x);
-            best = min(best, length(vec2((tk - c) * scale, dist)) - r);
+        float cover = 0.0;
+        // The dash the fragment is in or after, and one each side: a cap or a casing may
+        // reach over from a neighbor, right across a short gap. Near an end the nearest may
+        // not be drawn, so there as many as can reach.
+#ifdef ENDS
+        int n = end.x < 0.0 ? 1 : int(clamp(ceil((u_cap > 0.5 ? u_outset : u_dash_grow + u_blur) / (period * scale)), 1.0, 4.0));
+#else
+        const int n = 1;
+#endif
+        for (int k = -n; k <= n; k++) {
+            float start = (first + float(k)) * period - phase;
+            float p = side > 0.0 ? start : -start - dash.x;
+            float q = p + dash.x;
+#ifdef ENDS
+            // Near an end, the tessellator has decided which dashes are drawn, and has chosen
+            // what to compare so that no dash comes near the threshold: the last bits of the
+            // interpolation cannot choose pixel by pixel.
+            float keep = end.x < 0.0 ? 1.0 : step(p + end.x * dash.x, end.w) * step(-end.y, p + 0.5 * dash.x);
+            // Where the pattern stops, a dash is drawn no further than the end, so the cut
+            // is closed in the dash's own shape, casing and all.
+            q = min(q, end.z);
+#else
+            const float keep = 1.0;
+#endif
+            // How far along the fragment is outside the dash; inside it, how deep, negative.
+            float d = max(p - w, w - q) * scale;
+            if (u_cap > 0.5) cover = max(cover, keep * clamp((r - length(vec2(max(d, 0.0), dist))) / u_blur + 0.5, 0.0, 1.0));
+            // Summed, so a casing that grows across the whole gap closes it without a seam.
+            else cover = min(cover + keep * clamp((u_dash_grow - d) / u_blur + 0.5, 0.0, 1.0), 1.0);
         }
-        return base * clamp(-best / u_blur + 0.5, 0.0, 1.0);
+        return base * cover;
     }
+    float along = at + side * past / scale;
     float period = dash.y;
     float t = mod(along, period) - period * 0.5;
     float r = u_outset - 0.5 * u_blur;
     float d = length(vec2(t * scale, dist));
     return clamp((r - d) / u_blur + 0.5, 0.0, 1.0);
 }
+#endif
 void main() {
 #ifdef GLOBE
     if (v_depth > 1.0) discard;
 #endif
+#ifdef ENDS
+    // Near an end of a look with open gaps, the normal holds the fragment's place across the
+    // lane and from the end of its piece, and what the piece draws there (END_STEP in
+    // tessellate.ts).
+    float code = abs(v_normal.y);
+    bool coded = code > 1.5;
+    float whole = floor(code / END_STEP);
+    float place = code - whole * END_STEP;
+    bool cap = coded && place < 0.5 * (END_CAP + END_CAP_SPAN + END_RIBBON);
+    // Past the end the cap is as long as the lane's half width on screen; before it, the
+    // ribbon counts layout px.
+    float past = !coded ? 0.0 : cap ? (place - END_CAP) / END_CAP_SPAN * u_outset : (END_RIBBON - place) * u_along_scale;
+    float beyond = coded ? floor((v_normal.x + 0.5 * END_ACROSS) / END_ACROSS) : 0.0;
+    float dist = (coded ? abs(v_normal.x - beyond * END_ACROSS) : length(v_normal)) * u_outset;
+    float alpha = clamp((u_outset - dist) / u_blur, 0.0, 1.0);
+    if (cap && u_dash.y <= 0.0) {
+        // A solid pass over a cap is the highlight's, and shapes the cap itself: square over
+        // square dash caps, to hold their corners, else round as a fan is. A dashed pass needs
+        // no shape for the cap: each dash it draws there has its own.
+        if (u_cap > 0.1 && u_cap < 0.5) alpha *= clamp((u_outset - past) / u_blur, 0.0, 1.0);
+        else alpha = clamp((u_outset - length(vec2(dist, past))) / u_blur, 0.0, 1.0);
+    }
+#else
     float dist = length(v_normal) * u_outset;
     float alpha = clamp((u_outset - dist) / u_blur, 0.0, 1.0);
+#endif
+#ifdef DASH
     if (u_dash.y > 0.0) {
-        float now = dashed(alpha, v_along, u_dash, u_along_scale, dist);
+#ifdef ENDS
+        float kind = mod(whole - 1.0, 4.0);
+        float inward = floor((whole - 1.0) / 4.0);
+        bool stops = kind > 0.5;
+        // Where the pattern stops, the point of a dash that decides is its middle, its inner
+        // end, or its outer end, and it must lie inside the end. Where it runs on, the
+        // dashes beyond the end are drawn too, as far as the second limit.
+        // Where a branch gives way at a fork, the pattern stops that far inside the end: the
+        // second limit of an end where it stops (forkStarts in tessellate.ts).
+        float start = stops && beyond < END_NO_LIMIT - 0.5 ? beyond : 0.0;
+        vec4 end = !coded ? vec4(-1.0, 1e6, 1e6, 0.0) : vec4(
+            kind < 1.5 ? 0.5 : kind < 2.5 ? 0.0 : 1.0,
+            inward > END_NO_LIMIT - 0.5 ? 1e6 : inward - END_LIMIT_ZERO,
+            stops ? -start : 1e6,
+            stops ? -start : beyond > END_NO_LIMIT - 0.5 ? 1e6 : beyond - END_LIMIT_ZERO);
+        float side = coded ? sign(v_normal.y) : 1.0;
+        // Where the next piece carries the pattern on, this one draws half a px past the end
+        // and no further: enough to leave no seam where the two meet at an angle, and the
+        // rest of a cut dash is the next piece's. The cut has no edge of its own to soften or
+        // to case, as both pieces draw the same dash across it.
+        if (coded && !stops && past > 0.5) alpha = 0.0;
+#else
+        const bool coded = false;
+        const bool stops = false;
+        const float past = 0.0;
+        const float side = 1.0;
+        const vec4 end = vec4(-1.0, 1e6, 1e6, 0.0);
+#endif
+        float now = dashed(alpha, v_along, past, side, end, u_dash, u_along_scale, dist);
+#ifdef FADE
         // Mid-fade, the last build's pattern dissolves into this one's, as MapLibre fades a
         // dash array between zooms. A vertex with no match in the last build has no weight.
-        float w = u_fade < 1.0 ? clamp(v_along_old.y, 0.0, 1.0) * (1.0 - u_fade) : 0.0;
-        alpha = w > 0.0 ? mix(now, dashed(alpha, v_along_old.x, u_dash_old, u_along_scale_old, dist), w) : now;
+        // The last build's distance is the fragment's own before the end, and the end's past
+        // it. The codes were made for this build's pattern, and nothing here can say which
+        // of the last build's dashes to leave out so that both ends of a short piece agree.
+        // So every dash that reaches half a px inside the end is drawn, closed where the
+        // pattern stops: a dash the last build left out shows as a sliver while it fades.
+        // One that starts at the end or past it is not begun, or its casing would stand
+        // alone past the end. Where the pattern starts inside the end, at a fork, the same
+        // holds at that start.
+        float w = clamp(v_along_old.y, 0.0, 1.0) * (1.0 - u_fade);
+        float at_old = v_along_old.x - side * min(past, 0.0) / u_along_scale_old;
+        // A start inside the end is in this build's px; the last build's pattern counts its own.
+#ifdef ENDS
+        float z_old = !(coded && stops) ? end.z : start > END_NO_LIMIT - 1.5 ? -1e6 : end.z * u_along_scale / u_along_scale_old;
+#else
+        // Only a look with open gaps has ends, and their names.
+        float z_old = end.z;
+#endif
+        alpha = mix(now, dashed(alpha, at_old, past, side, vec4(coded && stops ? 0.0 : -1.0, 1e6, z_old, coded && stops ? z_old - 0.5 : -0.5), u_dash_old, u_along_scale_old, dist), w);
+#else
+        alpha = now;
+#endif
     }
+#endif
     if (u_cover > 0.5) {
         if (u_cover < 1.5) {
             if (alpha < 1.0) discard;
@@ -406,7 +535,8 @@ export class LaneLayer implements CustomLayerInterface {
     private map: LaneMap | null = null;
     private gl: WebGL2RenderingContext | null = null;
     /** Per projection variant; null for one that failed to build, so it is not tried every frame. */
-    private programs = new Map<string, {program: WebGLProgram; vao: WebGLVertexArrayObject; uniforms: Record<string, WebGLUniformLocation | null>; alongOld: number} | null>();
+    private programs = new Map<string, ProgramEntry | null>();
+    private shader = new ShaderState();
     private vbo: WebGLBuffer | null = null;
     private cbo: WebGLBuffer | null = null;
     private ibo: WebGLBuffer | null = null;
@@ -957,22 +1087,22 @@ export class LaneLayer implements CustomLayerInterface {
     }
 
     /** A failure is logged once and draws nothing, rather than throwing every frame. */
-    private programFor(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData']) {
-        const name = shaderData.variantName;
+    private programFor(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData'], kind: ShaderVariant): ProgramEntry | null {
+        const name = `${shaderData.variantName}/${kind}`;
         if (this.programs.has(name)) return this.programs.get(name)!;
         let entry = null;
         try {
-            entry = this.buildProgram(gl, shaderData);
+            entry = this.buildProgram(gl, shaderData, kind);
         } catch (err) {
-            console.error(`maplibre-gl-lanes: lanes will not draw in the ${name} projection:`, err);
+            console.error(`maplibre-gl-lanes: lanes will not draw in the ${shaderData.variantName} projection:`, err);
         }
         this.programs.set(name, entry);
         return entry;
     }
 
-    private buildProgram(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData']) {
+    private buildProgram(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData'], kind: ShaderVariant): ProgramEntry {
         const vsSource = `#version 300 es\nprecision highp float;\n${shaderData.vertexShaderPrelude}\n${shaderData.define}\n${VERTEX_SHADER_BODY}`;
-        const fsSource = `#version 300 es\nprecision highp float;\n${shaderData.define}\n${FRAGMENT_SHADER_BODY}`;
+        const fsSource = fragmentSource(shaderData.define, kind);
         const vs = compile(gl, gl.VERTEX_SHADER, vsSource);
         const fs = compile(gl, gl.FRAGMENT_SHADER, fsSource);
         const program = gl.createProgram()!;
@@ -987,7 +1117,7 @@ export class LaneLayer implements CustomLayerInterface {
             throw new Error(`program link failed: ${log}`);
         }
         const uniforms: Record<string, WebGLUniformLocation | null> = {};
-        for (const u of ['u_units_per_px', 'u_outset', 'u_blur', 'u_override', 'u_opacity', 'u_dash', 'u_cap', 'u_along_scale', 'u_cover',
+        for (const u of ['u_units_per_px', 'u_outset', 'u_blur', 'u_override', 'u_opacity', 'u_dash', 'u_cap', 'u_dash_grow', 'u_along_scale', 'u_cover',
             'u_dash_old', 'u_along_scale_old', 'u_fade',
             'u_projection_matrix', 'u_projection_tile_mercator_coords', 'u_projection_clipping_plane', 'u_projection_transition', 'u_projection_fallback_matrix']) {
             uniforms[u] = gl.getUniformLocation(program, u);
@@ -1062,8 +1192,8 @@ export class LaneLayer implements CustomLayerInterface {
         const layout = layoutAtZoom(this.graph, zoom, this.sizes, {bounds, smooth: this.smooth, openFolds: this.openFolds, laneStyle: this.laneStyle ?? undefined, cache: this.layoutCache});
         const t1 = performance.now();
         // A view into buffers the cache reuses: upload now, never read again.
-        const width = checkedSizes(this.sizes, zoom).width;
-        const mesh = tessellate(layout.paths, {scale: layout.scale, origin: this.origin, unitsPerMercator: this.unitsPerMercator, drawOrder: layout.drawOrder, width, cache: this.meshCache});
+        const {width, casingWidth} = checkedSizes(this.sizes, zoom);
+        const mesh = tessellate(layout.paths, {scale: layout.scale, origin: this.origin, unitsPerMercator: this.unitsPerMercator, drawOrder: layout.drawOrder, width, casingWidth, cache: this.meshCache});
         const t2 = performance.now();
         this.upload(mesh);
         this.fadeReadMs = 0;
@@ -1279,9 +1409,11 @@ export class LaneLayer implements CustomLayerInterface {
         const frame = this.builtWith;
         if (!mesh || !mesh.indexCount || !frame) return;
 
-        const entry = this.programFor(gl, args.shaderData);
-        if (!entry) return;
-        const {program, vao, uniforms, alongOld} = entry;
+        // The uniforms are set through `shader`, which holds them for whichever of the
+        // programs a draw then needs.
+        const shader = this.shader;
+        shader.begin(gl, (kind) => this.programFor(gl, args.shaderData, kind));
+        if (!shader.use('solid')) return;
         // MapLibre 6 passes `getProjectionData`; 5.x has it on the transform.
         // Both read only `canonical` and `wrap`, so a literal tile id serves.
         type ProjectionData = ReturnType<CustomRenderMethodInput['getProjectionData']>;
@@ -1305,31 +1437,23 @@ export class LaneLayer implements CustomLayerInterface {
         const globeScale = 1 + (1 / Math.cos((centerLat * Math.PI) / 180) - 1) * pd.projectionTransition;
         const unitsPerPx = frame.unitsPerMercator / (512 * Math.pow(2, zoom)) / globeScale;
 
-        gl.useProgram(program);
-        gl.bindVertexArray(vao);
-        gl.uniformMatrix4fv(uniforms.u_projection_matrix, false, pd.mainMatrix as Float32List);
-        gl.uniformMatrix4fv(uniforms.u_projection_fallback_matrix, false, pd.fallbackMatrix as Float32List);
-        gl.uniform4f(uniforms.u_projection_tile_mercator_coords, ...pd.tileMercatorCoords);
-        gl.uniform4f(uniforms.u_projection_clipping_plane, ...pd.clippingPlane);
-        gl.uniform1f(uniforms.u_projection_transition, pd.projectionTransition);
-        gl.uniform1f(uniforms.u_units_per_px, unitsPerPx);
-        gl.uniform1f(uniforms.u_along_scale, alongScale);
-        gl.uniform1f(uniforms.u_blur, 1 / dpr);
-        gl.uniform1f(uniforms.u_opacity, this.opacity);
-        gl.uniform1f(uniforms.u_cover, COVER_ALL);
+        shader.matrix('u_projection_matrix', pd.mainMatrix as Float32List);
+        shader.matrix('u_projection_fallback_matrix', pd.fallbackMatrix as Float32List);
+        shader.set4('u_projection_tile_mercator_coords', ...pd.tileMercatorCoords);
+        shader.set4('u_projection_clipping_plane', ...pd.clippingPlane);
+        shader.set1('u_projection_transition', pd.projectionTransition);
+        shader.set1('u_units_per_px', unitsPerPx);
+        shader.set1('u_along_scale', alongScale);
+        shader.set1('u_blur', 1 / dpr);
+        shader.set1('u_opacity', this.opacity);
+        shader.set1('u_cover', COVER_ALL);
         // A fade belongs to the mesh it was read for, and ends on its own clock.
         let fade = this.fade;
         const fadeT = fade ? (performance.now() - fade.start) / fade.duration : 1;
         if (fade && !(fadeT < 1)) fade = this.fade = null;
-        if (alongOld >= 0) {
-            if (fade) gl.enableVertexAttribArray(alongOld);
-            else {
-                gl.disableVertexAttribArray(alongOld);
-                gl.vertexAttrib2f(alongOld, 0, 0);
-            }
-        }
-        gl.uniform1f(uniforms.u_fade, fade ? Math.max(0, fadeT) : 1);
-        if (fade) gl.uniform1f(uniforms.u_along_scale_old, Math.pow(2, zoom - fade.from.zoom));
+        shader.fading(!!fade);
+        shader.set1('u_fade', fade ? Math.max(0, fadeT) : 1);
+        if (fade) shader.set1('u_along_scale_old', Math.pow(2, zoom - fade.from.zoom));
         // Every draw is set out from the depth MapLibre gave this layer, and restored to it. That
         // depth follows from the layer's place in the style, and reading it is a round trip to the
         // GPU process, so it is read again only when the place changes. Or when terrain comes or
@@ -1355,8 +1479,9 @@ export class LaneLayer implements CustomLayerInterface {
         const aa = 0.5 / dpr;
         // A route is a run of adjacent groups, one per look, drawn together
         // so its own pieces never show seams. Highlighted routes go last.
-        gl.uniform2f(uniforms.u_dash, 0, 0);
-        gl.uniform1f(uniforms.u_cap, 0);
+        shader.set2('u_dash', 0, 0);
+        shader.set1('u_cap', 0);
+        shader.set1('u_dash_grow', 0);
         const runs: number[][] = [];
         for (let gi = 0; gi < mesh.groupRoutes.length; ) {
             const route = mesh.groupRoutes[gi];
@@ -1402,24 +1527,31 @@ export class LaneLayer implements CustomLayerInterface {
         const split = dimmed && hl!.bright.size > 0 ? this.splitFor(mesh, hl!) : null;
         const restOpacity = dimmed ? this.opacity * hl!.dim : this.opacity;
         const opacities = split ? {dimmed: restOpacity, bright: this.opacity, split} : null;
-        if (dimmed) gl.uniform1f(uniforms.u_opacity, restOpacity);
+        if (dimmed) shader.set1('u_opacity', restOpacity);
         for (const run of runs) {
-            if (!lifted.has(run[0])) this.drawRoute(gl, uniforms, run, style, dashStyle, aa, once, marks, restOpacity, opacities);
+            if (!lifted.has(run[0])) this.drawRoute(gl, shader, run, style, dashStyle, aa, once, marks, restOpacity, opacities);
         }
         if (hl && liftedRuns.length) {
-            gl.uniform1f(uniforms.u_opacity, this.opacity);
+            shader.set1('u_opacity', this.opacity);
             const outlineEdge = style.width / 2 + style.casingWidth + widthAt(hl.outlineWidth, zoom);
             // Every halo, then every outline, then the lanes, or one route's
             // halo would wash over the next lifted lane. Both clear the mark,
             // in a second draw without color, so the color stays under a layer above.
+            // Under its own cap, so the outline of a lane with square dash caps ends square too
+            // and their corners stay inside it.
+            const liftGroup = (gi: number) => {
+                shader.set1('u_cap', capOf(mesh.groupLooks[gi]));
+                if (!shader.use(cutsDashes(mesh.groupLooks[gi]) ? 'ends' : 'solid')) return;
+                gl.drawElements(gl.TRIANGLES, mesh.groups[gi][1], gl.UNSIGNED_INT, mesh.groups[gi][0] * 4);
+            };
             const lift = () => {
-                for (const gi of lifted) gl.drawElements(gl.TRIANGLES, mesh.groups[gi][1], gl.UNSIGNED_INT, mesh.groups[gi][0] * 4);
+                for (const gi of lifted) liftGroup(gi);
                 if (!once) return;
                 gl.depthFunc(gl.ALWAYS);
                 gl.depthMask(true);
                 this.depthAt(gl, DEPTH_CLEAR);
                 gl.colorMask(false, false, false, false);
-                for (const gi of lifted) gl.drawElements(gl.TRIANGLES, mesh.groups[gi][1], gl.UNSIGNED_INT, mesh.groups[gi][0] * 4);
+                for (const gi of lifted) liftGroup(gi);
                 gl.colorMask(true, true, true, true);
                 gl.depthMask(false);
                 gl.depthFunc(gl.LEQUAL);
@@ -1427,18 +1559,18 @@ export class LaneLayer implements CustomLayerInterface {
             };
             if (hl.halo) {
                 // The blur spans the fade, so the opaque core never doubles on overlap.
-                gl.uniform1f(uniforms.u_blur, Math.max(1 / dpr, widthAt(hl.haloBlur, zoom)));
-                gl.uniform1f(uniforms.u_outset, outlineEdge + widthAt(hl.haloWidth, zoom) + aa);
-                gl.uniform4fv(uniforms.u_override, hl.halo);
+                shader.set1('u_blur', Math.max(1 / dpr, widthAt(hl.haloBlur, zoom)));
+                shader.set1('u_outset', outlineEdge + widthAt(hl.haloWidth, zoom) + aa);
+                shader.set4v('u_override', hl.halo);
                 lift();
-                gl.uniform1f(uniforms.u_blur, 1 / dpr);
+                shader.set1('u_blur', 1 / dpr);
             }
             if (hl.outline) {
-                gl.uniform1f(uniforms.u_outset, outlineEdge + aa);
-                gl.uniform4fv(uniforms.u_override, hl.outline);
+                shader.set1('u_outset', outlineEdge + aa);
+                shader.set4v('u_override', hl.outline);
                 lift();
             }
-            for (const run of liftedRuns) this.drawRoute(gl, uniforms, run, style, dashStyle, aa, once, marks, this.opacity);
+            for (const run of liftedRuns) this.drawRoute(gl, shader, run, style, dashStyle, aa, once, marks, this.opacity);
         }
         if (offscreen) {
             // The marks are cleared next frame anyway: a tiled GPU need not write them out.
@@ -1503,7 +1635,7 @@ export class LaneLayer implements CustomLayerInterface {
      * go last first, since the first full fragment keeps its pixel, so the
      * one on top stays the one on top.
      */
-    private drawRoute(gl: WebGL2RenderingContext, uniforms: Record<string, WebGLUniformLocation | null>, run: number[], style: {width: number; casingWidth: number}, dashStyle: {width: number}, aa: number, once: boolean,
+    private drawRoute(gl: WebGL2RenderingContext, shader: ShaderState, run: number[], style: {width: number; casingWidth: number}, dashStyle: {width: number}, aa: number, once: boolean,
         marks: boolean, opacity: number, opacities: {dimmed: number; bright: number; split: (RunSplit | null)[]} | null = null): void {
         const mesh = this.mesh!;
         const meta = (this.builtWith?.graph ?? this.graph).routes.get(mesh.groupRoutes[run[0]]);
@@ -1523,50 +1655,66 @@ export class LaneLayer implements CustomLayerInterface {
             if (!sp) return pass === 'bright' ? [] : [mesh.groupDots[gi]];
             return pass === 'bright' ? sp.dotsBright : sp.dotsDimmed;
         };
-        const drawAll = (ranges: [number, number][]) => {
+        const drawAll = (ranges: [number, number][], kind: ShaderKind) => {
+            if (!shader.use(kind)) return;
             for (const [first, count] of ranges) if (count) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4);
         };
-        const draw = (gi: number, pass: Pass) => drawAll(ribbon(gi, pass));
+        // A look with open gaps holds its ends in its vertices, which only one program reads,
+        // pattern or none.
+        const draw = (gi: number, pass: Pass, patterned = false) =>
+            drawAll(ribbon(gi, pass), cutsDashes(mesh.groupLooks[gi]) ? 'ends' : patterned ? 'dash' : 'solid');
         // Dots are the mesh's own quads: cut from the ribbon they are round only where it is straight.
-        const drawDashes = (gi: number, look: LaneLook, pass: Pass) => {
+        // `casing` is the casing width when the draw is the casing of a dash (see `u_dash_grow`).
+        const drawDashes = (gi: number, look: LaneLook, pass: Pass, casing = 0) => {
             const dots = mesh.groupDots[gi];
             // Mid-fade, dots are cut from the ribbon, which carries both patterns.
             if (look.dash![0] === 0 && dots && dots[1] && !fade) {
-                drawAll(dotRanges(gi, pass));
+                drawAll(dotRanges(gi, pass), 'solid');
                 return;
             }
             const period = periodOf(look);
-            gl.uniform2f(uniforms.u_dash, period[0], period[1]);
-            if (fade) gl.uniform2f(uniforms.u_dash_old, look.dash![0] * fade.from.width, look.dash![1] * fade.from.width);
-            draw(gi, pass);
-            gl.uniform2f(uniforms.u_dash, 0, 0);
+            // Set here, not by the fill alone: the casing and the clearing of the marks are cut
+            // to the same dashes.
+            shader.set1('u_cap', capOf(look));
+            // A square cap is half the lane wide on screen, as a round one is, whatever zoom the
+            // dashes were sized at.
+            const grow = look.dash![0] === 0 || look.dashCap === 'round' ? 0 : casing + (look.dashCap === 'square' ? style.width / 2 : 0);
+            if (grow) shader.set1('u_dash_grow', grow);
+            shader.set2('u_dash', period[0], period[1]);
+            if (fade) shader.set2('u_dash_old', look.dash![0] * fade.from.width, look.dash![1] * fade.from.width);
+            draw(gi, pass, true);
+            shader.set2('u_dash', 0, 0);
+            if (grow) shader.set1('u_dash_grow', 0);
         };
         const lit = !!split && run.some((gi) => split[gi]);
         const passes: Pass[] = lit ? ['dimmed', 'bright'] : ['all'];
         const setOpacity = (pass: Pass) => {
-            if (lit) gl.uniform1f(uniforms.u_opacity, pass === 'bright' ? opacities!.bright : opacities!.dimmed);
+            if (lit) shader.set1('u_opacity', pass === 'bright' ? opacities!.bright : opacities!.dimmed);
         };
         if (this.casing && meta?.casing !== false) {
-            gl.uniform1f(uniforms.u_outset, style.width / 2 + style.casingWidth + aa);
-            gl.uniform4fv(uniforms.u_override, this.casing);
+            shader.set1('u_outset', style.width / 2 + style.casingWidth + aa);
+            shader.set4v('u_override', this.casing);
             for (const pass of passes) for (const gi of run) {
                 if (pass === 'bright' && !split![gi]) continue;
                 setOpacity(pass);
                 const look = mesh.groupLooks[gi];
-                // Dots with no color between them are cased dot by dot.
-                const dotted = !!look.dash && look.dash[0] === 0 && !look.dashColor;
-                const drawCasing = dotted ? () => drawDashes(gi, look, pass) : () => draw(gi, pass);
+                // With no color between them, dots are cased dot by dot and dashes dash by dash,
+                // ends as well as sides: a solid casing would show through the gaps as a line.
+                // The casing takes its width from each end of the gap, so the dashes keep
+                // their length.
+                const shaped = !!look.dash && !look.dashColor;
+                const drawCasing = shaped ? () => drawDashes(gi, look, pass, style.casingWidth) : () => draw(gi, pass);
                 if (once) {
                     // Full fragments set the mark, partial ones only test it.
                     gl.depthFunc(gl.LESS);
                     this.depthAt(gl, DEPTH_MARK);
                     gl.depthMask(true);
-                    gl.uniform1f(uniforms.u_cover, COVER_FULL);
+                    shader.set1('u_cover', COVER_FULL);
                     drawCasing();
                     gl.depthMask(false);
-                    gl.uniform1f(uniforms.u_cover, COVER_PARTIAL);
+                    shader.set1('u_cover', COVER_PARTIAL);
                     drawCasing();
-                    gl.uniform1f(uniforms.u_cover, COVER_ALL);
+                    shader.set1('u_cover', COVER_ALL);
                 } else {
                     drawCasing();
                 }
@@ -1576,7 +1724,7 @@ export class LaneLayer implements CustomLayerInterface {
             gl.depthFunc(gl.LEQUAL);
             this.depthAt(gl, 0);
         }
-        gl.uniform1f(uniforms.u_outset, style.width / 2 + aa);
+        shader.set1('u_outset', style.width / 2 + aa);
         const fillPasses: Pass[] = lit ? ['dimmed', 'bright'] : ['all'];
         for (const pass of fillPasses) {
             const groups = pass === 'bright' ? run.filter((gi) => split![gi]) : run;
@@ -1590,44 +1738,43 @@ export class LaneLayer implements CustomLayerInterface {
                 gl.depthFunc(gl.LESS);
                 this.depthAt(gl, depth);
                 gl.depthMask(true);
-                gl.uniform1f(uniforms.u_cover, COVER_FULL);
+                shader.set1('u_cover', COVER_FULL);
                 paint();
                 gl.depthMask(false);
-                gl.uniform1f(uniforms.u_cover, COVER_PARTIAL);
+                shader.set1('u_cover', COVER_PARTIAL);
                 paint();
-                gl.uniform1f(uniforms.u_cover, COVER_ALL);
+                shader.set1('u_cover', COVER_ALL);
             };
             setOpacity(pass);
             for (const gi of paintOnce ? [...groups].reverse() : groups) {
                 const look = mesh.groupLooks[gi];
                 const dash = look.dash;
-                gl.uniform1f(uniforms.u_cap, look.dashCap === 'round' ? 1 : 0);
                 if (dash && look.dashColor && paintOnce) {
                     // The dashes claim their pixels before the dash color, which
                     // would show through them; their soft edges go over it after.
                     gl.depthFunc(gl.LESS);
                     this.depthAt(gl, DEPTH_FILL);
                     gl.depthMask(true);
-                    gl.uniform1f(uniforms.u_cover, COVER_FULL);
-                    gl.uniform4f(uniforms.u_override, 0, 0, 0, -1);
+                    shader.set1('u_cover', COVER_FULL);
+                    shader.set4('u_override', 0, 0, 0, -1);
                     drawDashes(gi, look, pass);
-                    gl.uniform4fv(uniforms.u_override, this.dashColor(look.dashColor));
+                    shader.set4v('u_override', this.dashColor(look.dashColor));
                     fill(() => draw(gi, pass), DEPTH_FILL);
                     this.depthAt(gl, DEPTH_FILL_OVER);
-                    gl.uniform1f(uniforms.u_cover, COVER_PARTIAL);
-                    gl.uniform4f(uniforms.u_override, 0, 0, 0, -1);
+                    shader.set1('u_cover', COVER_PARTIAL);
+                    shader.set4('u_override', 0, 0, 0, -1);
                     drawDashes(gi, look, pass);
-                    gl.uniform1f(uniforms.u_cover, COVER_ALL);
+                    shader.set1('u_cover', COVER_ALL);
                 } else if (dash && look.dashColor) {
-                    gl.uniform4fv(uniforms.u_override, this.dashColor(look.dashColor));
+                    shader.set4v('u_override', this.dashColor(look.dashColor));
                     draw(gi, pass);
-                    gl.uniform4f(uniforms.u_override, 0, 0, 0, -1);
+                    shader.set4('u_override', 0, 0, 0, -1);
                     drawDashes(gi, look, pass);
                 } else if (dash) {
-                    gl.uniform4f(uniforms.u_override, 0, 0, 0, -1);
+                    shader.set4('u_override', 0, 0, 0, -1);
                     fill(() => drawDashes(gi, look, pass), DEPTH_FILL);
                 } else {
-                    gl.uniform4f(uniforms.u_override, 0, 0, 0, -1);
+                    shader.set4('u_override', 0, 0, 0, -1);
                     fill(() => draw(gi, pass), DEPTH_FILL);
                 }
             }
@@ -1637,13 +1784,13 @@ export class LaneLayer implements CustomLayerInterface {
                 gl.colorMask(false, false, false, false);
                 gl.depthMask(true);
                 this.depthAt(gl, DEPTH_CLEAR);
-                gl.uniform1f(uniforms.u_cover, COVER_HALF);
+                shader.set1('u_cover', COVER_HALF);
                 for (const gi of groups) {
                     const look = mesh.groupLooks[gi];
                     if (look.dash && !look.dashColor) drawDashes(gi, look, pass);
                     else draw(gi, pass);
                 }
-                gl.uniform1f(uniforms.u_cover, COVER_ALL);
+                shader.set1('u_cover', COVER_ALL);
                 gl.depthMask(false);
                 gl.colorMask(true, true, true, true);
                 gl.depthFunc(gl.LEQUAL);
@@ -1651,10 +1798,134 @@ export class LaneLayer implements CustomLayerInterface {
             }
         }
         // The caller draws the next route at the dimmed opacity it set.
-        if (lit) gl.uniform1f(uniforms.u_opacity, opacities!.dimmed);
+        if (lit) shader.set1('u_opacity', opacities!.dimmed);
     }
 
 }
+
+/** `u_cap` of a square dash cap: under 0.5 with butt, since both end a dash flat. */
+const CAP_SQUARE = 0.25;
+function capOf(look: LaneLook): number {
+    return look.dashCap === 'round' ? 1 : look.dashCap === 'square' ? CAP_SQUARE : 0;
+}
+
+/**
+ * Which fragment shader a draw needs: `solid` has no pattern, `dash` cuts one, and `ends` also
+ * reads the ends of a look with open gaps from its vertices (see `END_STEP` in tessellate.ts).
+ * Mid-fade, the two with a pattern are compiled with the last build's pattern as well.
+ *
+ * Several programs, not one with branches: a software rasterizer that shades several pixels
+ * at a time runs both sides of a branch and keeps one result, so in one program every solid
+ * lane paid for the pattern, the ends and the fade it has not got.
+ */
+type ShaderKind = 'solid' | 'dash' | 'ends';
+type ShaderVariant = ShaderKind | 'dash-fade' | 'ends-fade';
+
+/** Every way the fragment shader is compiled. */
+export const SHADER_VARIANTS: ShaderVariant[] = ['solid', 'dash', 'ends', 'dash-fade', 'ends-fade'];
+
+/**
+ * The fragment shader of one variant. Exported for `scripts/smoke-pages.mjs`, which compiles
+ * each in a browser: no test here has a GLSL compiler, and a variant that fails to compile
+ * draws nothing only where a map needs it, as a dotted lane does mid-fade.
+ */
+export function fragmentSource(define: string, kind: ShaderVariant): string {
+    const defines = (kind === 'solid' ? '' : '#define DASH\n') + (kind.startsWith('ends') ? '#define ENDS\n' : '') + (kind.endsWith('-fade') ? '#define FADE\n' : '');
+    return `#version 300 es\nprecision highp float;\n${define}\n${defines}${FRAGMENT_SHADER_BODY}`;
+}
+
+interface ProgramEntry {
+    program: WebGLProgram;
+    vao: WebGLVertexArrayObject;
+    uniforms: Record<string, WebGLUniformLocation | null>;
+    alongOld: number;
+}
+
+/**
+ * The uniforms of a frame, held so that they can follow the draws from one program to
+ * another: a uniform belongs to the program it was set on, and the draws of one route may
+ * need all three.
+ */
+class ShaderState {
+    private gl: WebGL2RenderingContext | null = null;
+    private pick: ((kind: ShaderVariant) => ProgramEntry | null) | null = null;
+    private entry: ProgramEntry | null = null;
+    private values = new Map<string, {n: number; v: number[] | Float32List}>();
+    private fade = false;
+
+    /** Starts a frame: nothing is bound, and nothing of the last frame is kept. */
+    begin(gl: WebGL2RenderingContext, pick: (kind: ShaderVariant) => ProgramEntry | null): void {
+        this.gl = gl;
+        this.pick = pick;
+        this.entry = null;
+        this.values.clear();
+        this.fade = false;
+    }
+
+    /** Binds the program of `kind` with every uniform as last set. False if it failed to build. */
+    use(kind: ShaderKind): boolean {
+        const gl = this.gl!;
+        const entry = this.pick!(this.fade && kind !== 'solid' ? `${kind}-fade` : kind);
+        if (!entry) return false;
+        if (entry === this.entry) return true;
+        this.entry = entry;
+        gl.useProgram(entry.program);
+        gl.bindVertexArray(entry.vao);
+        this.bindFade(entry);
+        for (const [name, value] of this.values) this.send(entry.uniforms[name], value);
+        return true;
+    }
+
+    /** Whether a fade is under way, set before the frame's first draw: the last build's distances are read only then. */
+    fading(on: boolean): void {
+        this.fade = on;
+        if (this.entry) this.bindFade(this.entry);
+    }
+
+    set1(name: string, a: number): void { this.set(name, 1, a, 0, 0, 0); }
+    set2(name: string, a: number, b: number): void { this.set(name, 2, a, b, 0, 0); }
+    set4(name: string, a: number, b: number, c: number, d: number): void { this.set(name, 4, a, b, c, d); }
+    set4v(name: string, v: Float32List): void { this.keep(name, VECTOR, v); }
+    matrix(name: string, m: Float32List): void { this.keep(name, MATRIX, m); }
+
+    private set(name: string, n: number, a: number, b: number, c: number, d: number): void {
+        let value = this.values.get(name);
+        if (!value || value.n !== n) this.values.set(name, value = {n, v: [0, 0, 0, 0]});
+        const v = value.v as number[];
+        v[0] = a;
+        v[1] = b;
+        v[2] = c;
+        v[3] = d;
+        if (this.entry) this.send(this.entry.uniforms[name], value);
+    }
+
+    private keep(name: string, n: number, v: Float32List): void {
+        const value = {n, v};
+        this.values.set(name, value);
+        if (this.entry) this.send(this.entry.uniforms[name], value);
+    }
+
+    private send(loc: WebGLUniformLocation | null | undefined, value: {n: number; v: number[] | Float32List}): void {
+        const gl = this.gl!, v = value.v;
+        if (loc == null) return;
+        if (value.n === 1) gl.uniform1f(loc, v[0]);
+        else if (value.n === 2) gl.uniform2f(loc, v[0], v[1]);
+        else if (value.n === 4) gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
+        else if (value.n === VECTOR) gl.uniform4fv(loc, v);
+        else gl.uniformMatrix4fv(loc, false, v);
+    }
+
+    private bindFade(entry: ProgramEntry): void {
+        const gl = this.gl!;
+        if (entry.alongOld < 0) return;
+        if (this.fade) gl.enableVertexAttribArray(entry.alongOld);
+        else {
+            gl.disableVertexAttribArray(entry.alongOld);
+            gl.vertexAttrib2f(entry.alongOld, 0, 0);
+        }
+    }
+}
+const VECTOR = 5, MATRIX = 16;
 
 const EXTENT = 8192;
 let nextSession = 1;

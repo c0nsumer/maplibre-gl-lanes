@@ -107,6 +107,39 @@ if (demoServer) {
 }
 
 let failed = 0;
+
+// Every variant of the fragment shader, compiled by the browser. The pages above bind only
+// the variants their lanes need, and none of them fades a pattern, so a variant can fail to
+// compile and every page still draw.
+{
+    const sources = await new Promise((done, fail) => {
+        const child = spawn(process.execPath, [join(root, 'scripts', 'run-ts.mjs'), join(root, 'scripts', 'shader-sources.ts')], {cwd: root});
+        let text = '';
+        child.stdout.on('data', (d) => { text += d; });
+        child.stderr.on('data', (d) => process.stderr.write(d));
+        child.on('close', (code) => code === 0 ? done(JSON.parse(text)) : fail(new Error(`shader-sources exited ${code}`)));
+    });
+    const {result: {targetId}} = await call('Target.createTarget', {url: 'about:blank'});
+    const {result: {sessionId}} = await call('Target.attachToTarget', {targetId, flatten: true});
+    const r = await call('Runtime.evaluate', {returnByValue: true, expression: `(() => {
+        const gl = document.createElement('canvas').getContext('webgl2');
+        if (!gl) return {error: 'no WebGL2 context'};
+        const logs = {};
+        for (const [name, source] of Object.entries(${JSON.stringify(sources)})) {
+            const s = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(s, source);
+            gl.compileShader(s);
+            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) logs[name] = gl.getShaderInfoLog(s);
+            gl.deleteShader(s);
+        }
+        return {logs};
+    })()`}, sessionId);
+    await call('Target.closeTarget', {targetId});
+    const value = r.result?.result?.value ?? {error: 'no result'};
+    const bad = value.error ? [['all', value.error]] : Object.entries(value.logs);
+    if (bad.length) failed++;
+    console.log(`${bad.length ? 'FAIL' : 'ok  '} fragment shader: ${Object.keys(sources).length} variants${bad.map(([name, log]) => `\n      ${name}: ${String(log).trim().split('\n')[0].slice(0, 160)}`).join('')}`);
+}
 for (const page of pages) {
     const {result: {targetId}} = await call('Target.createTarget', {url: 'about:blank'});
     const {result: {sessionId}} = await call('Target.attachToTarget', {targetId, flatten: true});

@@ -12,8 +12,9 @@ export interface LaneAppearance {
     color?: string;
     /**
      * [dash, gap] in lane widths, read as a MapLibre dash array. Gaps show
-     * `dashColor` if given, else the casing. `[0, gap]` draws round dots,
-     * which unlike MapLibre's stay round at every zoom.
+     * `dashColor` if given, else the map: each dash then has its own casing.
+     * `[0, gap]` draws round dots, which unlike MapLibre's stay round at
+     * every zoom.
      */
     dash?: [number, number];
     /** Fills the gaps of a dashed lane, which makes a two-color pattern. */

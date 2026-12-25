@@ -29,13 +29,16 @@ function recordingGl() {
     const dashes: [number, number][] = [];
     const floats: Record<string, number> = {};
     /** One entry per draw call, with the uniforms it was made under. */
-    const draws: {outset: number; dash: [number, number]; cap: number; first: number}[] = [];
+    const draws: {outset: number; dash: [number, number]; cap: number; grow: number; first: number}[] = [];
     const names = new Map<object, string>();
     const now: Record<string, number> = {};
     let dash: [number, number] = [0, 0];
     const gl = new Proxy({}, {
         get: (_, name: string) => {
             if (name === 'getProgramParameter' || name === 'getShaderParameter') return () => true;
+            // A complete framebuffer, so a translucent look gets its buffer and its marks.
+            if (name === 'FRAMEBUFFER_COMPLETE') return 1;
+            if (name === 'checkFramebufferStatus') return () => 1;
             if (name === 'getAttribLocation') return () => 0;
             if (name === 'getUniformLocation') return (_p: unknown, u: string) => {
                 const key = {};
@@ -52,7 +55,7 @@ function recordingGl() {
                 if (x || y) dashes.push([x, y]);
             };
             if (name === 'drawElements') return (_m: number, _c: number, _t: number, offset: number) => {
-                draws.push({outset: now.u_outset, dash, cap: now.u_cap, first: offset / 4});
+                draws.push({outset: now.u_outset, dash, cap: now.u_cap, grow: now.u_dash_grow, first: offset / 4});
             };
             return () => ({});
         },
@@ -160,6 +163,138 @@ describe('dash patterns', () => {
         const fills = draws.filter((d) => d.outset !== casing);
         expect(fills.length).toBeGreaterThan(0);
         expect(fills.some((d) => d.dash[0] > 0)).toBe(true);
+    });
+
+    it('case a one-color dash in its own shape, grown by the casing width at each end', () => {
+        const zoom = {value: 16};
+        const [a, b, c] = [...first.routes.keys()];
+        const cased = buildLineGraph(fc.features, {
+            routeProperty: 'route_id', colorProperty: 'route_colour',
+            routes: {
+                [a]: {dash: [4, 1], dashCap: 'square'},
+                [b]: {dash: [2, 1], dashCap: 'round'},
+                [c]: {dash: [3, 2], dashColor: 'white'},
+            },
+        });
+        orderLanes(cased);
+        const layer = new LaneLayer({id: 'lanes', graph: cased, sizes: style, worker: false});
+        const {gl, draws} = recordingGl();
+        layer.onAdd(mapStub(zoom), gl);
+        layer.render(gl, args);
+        const {width: w, casingWidth} = style(16);
+        const casing = draws.filter((d) => d.outset === w / 2 + casingWidth + 0.5);
+        const fills = draws.filter((d) => d.outset === w / 2 + 0.5);
+        // The casing is cut to the same period as the fill, and reaches into the gap.
+        const square = casing.filter((d) => d.dash[0] === 4 * w);
+        expect(square.length).toBeGreaterThan(0);
+        // A square cap reaches half a lane width past the dash, and the casing goes round that.
+        expect(square.every((d) => d.dash[1] === w && d.grow === w / 2 + casingWidth && d.cap === 0.25)).toBe(true);
+        // A round dash is cased by the wider outset alone, under its own cap, not the last route's.
+        const round = casing.filter((d) => d.dash[0] === 2 * w);
+        expect(round.length).toBeGreaterThan(0);
+        expect(round.every((d) => d.cap === 1)).toBe(true);
+        // No fill is grown by the casing, or the dashes would change length: only by its square cap.
+        expect(fills.some((d) => d.dash[0] === 4 * w)).toBe(true);
+        expect(fills.every((d) => d.grow === (d.dash[0] === 4 * w ? w / 2 : 0))).toBe(true);
+        // With a dash color the gaps are filled, so the casing stays one solid ribbon.
+        expect(casing.some((d) => d.dash[0] === 3 * w)).toBe(false);
+        expect(fills.some((d) => d.dash[0] === 3 * w)).toBe(true);
+    });
+
+    it('grow the casing of a butt dash by the casing width alone, and no fill', () => {
+        const zoom = {value: 16};
+        const [a] = [...first.routes.keys()];
+        const butt = buildLineGraph(fc.features, {
+            routeProperty: 'route_id', colorProperty: 'route_colour',
+            routes: {[a]: {dash: [2, 2]}},
+        });
+        orderLanes(butt);
+        const layer = new LaneLayer({id: 'lanes', graph: butt, sizes: style, worker: false});
+        const {gl, draws} = recordingGl();
+        layer.onAdd(mapStub(zoom), gl);
+        layer.render(gl, args);
+        const {width: w, casingWidth} = style(16);
+        const dashed = draws.filter((d) => d.dash[0] === 2 * w);
+        const casing = dashed.filter((d) => d.outset === w / 2 + casingWidth + 0.5);
+        const fills = dashed.filter((d) => d.outset === w / 2 + 0.5);
+        expect(casing.length).toBeGreaterThan(0);
+        expect(fills.length).toBeGreaterThan(0);
+        expect(casing.every((d) => d.grow === casingWidth && d.cap === 0)).toBe(true);
+        expect(fills.every((d) => d.grow === 0 && d.cap === 0)).toBe(true);
+    });
+
+    it('cut every pass of a translucent look to the same dash: marks, partial edges and the clearing', () => {
+        const zoom = {value: 16};
+        const [a, b] = [...first.routes.keys()];
+        const cased = buildLineGraph(fc.features, {
+            routeProperty: 'route_id', colorProperty: 'route_colour',
+            routes: {[a]: {dash: [4, 2], dashCap: 'square'}, [b]: {dash: [2, 2], dashCap: 'round'}},
+        });
+        orderLanes(cased);
+        // A translucent casing and layer: the casing and the fill are each drawn twice, and the
+        // marks cleared after, all through the dash.
+        const layer = new LaneLayer({id: 'lanes', graph: cased, sizes: style, worker: false, casingColor: 'rgba(0, 0, 0, 0.4)', opacity: 0.5});
+        const {gl, draws} = recordingGl();
+        layer.onAdd(mapStub(zoom), gl);
+        layer.render(gl, args);
+        const {width: w, casingWidth} = style(16);
+        const square = draws.filter((d) => d.dash[0] === 4 * w);
+        const casing = square.filter((d) => d.outset === w / 2 + casingWidth + 0.5);
+        const rest = square.filter((d) => d.outset === w / 2 + 0.5);
+        // Two casing draws a group, and the fill twice plus its clearing.
+        expect(casing.length).toBeGreaterThanOrEqual(2);
+        expect(rest.length).toBeGreaterThanOrEqual(3);
+        expect(casing.every((d) => d.grow === w / 2 + casingWidth && d.cap === 0.25)).toBe(true);
+        expect(rest.every((d) => d.grow === w / 2 && d.cap === 0.25)).toBe(true);
+        // The round route's passes keep their own cap whichever route drew before them.
+        const round = draws.filter((d) => d.dash[0] === 2 * w);
+        expect(round.length).toBeGreaterThanOrEqual(5);
+        expect(round.every((d) => d.cap === 1 && d.grow === 0)).toBe(true);
+        // And no solid draw is left with a dash's reach.
+        expect(draws.filter((d) => d.dash[0] === 0 && d.dash[1] === 0).every((d) => d.grow === 0)).toBe(true);
+    });
+
+    it('size the reach past a dash end at the current zoom, though the dash is sized at the build', () => {
+        const zoom = {value: 16};
+        const [a] = [...first.routes.keys()];
+        const cased = buildLineGraph(fc.features, {
+            routeProperty: 'route_id', colorProperty: 'route_colour',
+            routes: {[a]: {dash: [4, 2], dashCap: 'square'}},
+        });
+        orderLanes(cased);
+        const layer = new LaneLayer({id: 'lanes', graph: cased, sizes: style, worker: false});
+        const {gl, draws} = recordingGl();
+        layer.onAdd(mapStub(zoom), gl);
+        layer.render(gl, args);
+        const built = layer.getBuildInfo()!.build;
+        zoom.value = 16.2;
+        draws.length = 0;
+        layer.render(gl, args);
+        expect(layer.getBuildInfo()!.build).toBe(built);
+        // The period is still the build's; the cap and the casing are the lane's own on screen.
+        const now = style(16.2);
+        const square = draws.filter((d) => d.dash[0] === 4 * style(16).width);
+        expect(square.length).toBeGreaterThan(0);
+        const grows = new Set(square.map((d) => +d.grow.toFixed(6)));
+        expect(grows).toEqual(new Set([+(now.width / 2).toFixed(6), +(now.width / 2 + now.casingWidth).toFixed(6)]));
+    });
+
+    it('leave a dash uncased when the route turns its casing off', () => {
+        const zoom = {value: 16};
+        const [a] = [...first.routes.keys()];
+        const bare = buildLineGraph(fc.features, {
+            routeProperty: 'route_id', colorProperty: 'route_colour',
+            routes: {[a]: {dash: [4, 1], casing: false}},
+        });
+        orderLanes(bare);
+        const layer = new LaneLayer({id: 'lanes', graph: bare, sizes: style, worker: false});
+        const {gl, draws} = recordingGl();
+        layer.onAdd(mapStub(zoom), gl);
+        layer.render(gl, args);
+        const w = style(16).width;
+        const dashed = draws.filter((d) => d.dash[0] === 4 * w);
+        expect(dashed.length).toBeGreaterThan(0);
+        expect(dashed.every((d) => d.outset === w / 2 + 0.5 && d.grow === 0)).toBe(true);
     });
 
     it('take the new width once a rebuild has happened', () => {

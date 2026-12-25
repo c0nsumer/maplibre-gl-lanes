@@ -147,15 +147,35 @@ per-edge override.
 |---|---|---|
 | `color` | `string?` | CSS color of the lane fill. |
 | `dash` | `[number, number]?` | Dash pattern as `[dash, gap]`, in lane widths. |
-| `dashColor` | `string?` | Fills the gaps, which makes a two-color pattern. Without it the casing shows through. |
+| `dashColor` | `string?` | Fills the gaps, which makes a two-color pattern. Without it the gaps are open and the map shows through. |
 | `dashCap` | `'butt' \| 'round' \| 'square'?` | Default `'butt'`. The ends of each dash. |
 
 `dash` and `dashCap` follow MapLibre's
 [`line-dasharray`](https://maplibre.org/maplibre-style-spec/layers/#line-dasharray)
 and [`line-cap`](https://maplibre.org/maplibre-style-spec/layers/#line-cap).
-Lengths are in lane widths, and `'round'` caps reach half a lane width into
-each gap, as they do on a dashed line layer. Unlike `line-cap`, `dashCap`
-shapes dashes only: the ends of a solid lane are always round.
+Lengths are in lane widths, and `'round'` and `'square'` caps reach half a
+lane width into each gap, as they do on a dashed line layer. So a capped
+dash is one lane width longer than its `dash` length, and a gap of one lane
+width or less closes. `'butt'` dashes are exactly their `dash` length.
+Unlike `line-cap`, `dashCap` shapes dashes only: the ends of a solid lane
+are always round. Where a dashed lane with open gaps ends inside a dash,
+that dash ends there in its own shape. A dash is left out at the end if
+less than half a lane width of it fits, or less than half the dash for a
+shorter dash. A lane with a `dashColor` ends in a round cap of whichever
+color the pattern holds there.
+
+Without `dashColor`, each dash carries its own casing, on its sides and on
+its ends, in the shape of its `dashCap`. The casing takes its width from
+each end of the gap, so a dash keeps its length. The gap left open is the
+`dash` gap, less one lane width under `'round'` or `'square'` caps, less
+two casing widths. If nothing is left, the casing closes the gap. With
+`dashColor`, the casing is one solid line under the whole pattern.
+
+Setting `dashColor` to the casing color puts a solid line under a one-color
+dash again, if the casing and the layer are opaque. With a translucent
+casing, or with `opacity` or a highlight's `dim` below 1, the gaps come out
+darker than the casing's rim, because the casing lies under the dash color
+there. `dashColor` does not follow `setCasingColor`.
 
 A dash length of `0` draws round dots, so `[0, 2]` is a dot every two lane
 widths. Each dot is a disc of the lane's width, drawn from geometry of its

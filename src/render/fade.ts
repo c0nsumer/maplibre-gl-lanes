@@ -8,7 +8,7 @@
 
 import type {LanePath} from '../core/layout.js';
 import type {Mesh} from './tessellate.js';
-import {FLOATS_PER_VERTEX} from './tessellate.js';
+import {FLOATS_PER_VERTEX, decodeEnd, vertexAlong} from './tessellate.js';
 
 /** What reading a build's phase needs of it. */
 export interface PhaseSource {
@@ -138,9 +138,15 @@ export function alongFromSource(mesh: Mesh, src: PhaseSource, zoom: number, orig
             seen[vi] = 1;
             const o = vi * FLOATS_PER_VERTEX;
             const x = v[o] + v[o + 2] * upp, y = v[o + 1] + v[o + 3] * upp;
-            const nl = Math.sqrt(v[o + 6] * v[o + 6] + v[o + 7] * v[o + 7]);
-            const nx = nl > 0 ? v[o + 6] / nl : 0, ny = nl > 0 ? v[o + 7] / nl : 0;
-            const expect = v[o + 8] * toSource;
+            // Near the end of a dashed piece a vertex carries its place from the end, not a
+            // normal (`END_STEP`): there the extrusion is the direction across, but for a cap's
+            // far corners, which have none.
+            const end = decodeEnd(v[o + 6], v[o + 7]);
+            const coded = !!end, far = !!end && end.cap && end.from > 0.5;
+            const tx = coded ? (far ? 0 : v[o + 4]) : v[o + 6], ty = coded ? (far ? 0 : v[o + 5]) : v[o + 7];
+            const nl = Math.sqrt(tx * tx + ty * ty);
+            const nx = nl > 0 ? tx / nl : 0, ny = nl > 0 ? ty / nl : 0;
+            const expect = vertexAlong(v, o) * toSource;
             const gx = Math.floor(x / cell), gy = Math.floor(y / cell);
             const key = keyOf(gx, gy);
             let c = near.get(key);
