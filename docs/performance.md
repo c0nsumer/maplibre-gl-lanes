@@ -329,6 +329,28 @@ the same. `laneFeatures` runs it on the thread that calls it;
 `laneFeaturesAsync` asks the worker for it and resolves when it is ready,
 which is what a map with a worker should use.
 
+## Direction arrows
+
+The layer asks `arrowsFor` about every edge once per graph and joins the
+answers into runs: 2 ms for RAMBA's 492 edges, and about 1 ms for MFO.
+It places the arrows of the built lanes after each build, on the render
+thread. With arrows on every edge, which no map asks for:
+
+| Fixture | Zoom | Arrows, whole fixture | Placing them | Arrows, phone view | Placing them |
+|---|---|---|---|---|---|
+| RAMBA | 12 | 215 | 1 ms | 215 | 1 ms |
+| RAMBA | 14 | 569 | 3 ms | 418 | 2 ms |
+| RAMBA | 16 | 2068 | 4 ms | 217 | under 1 ms |
+| RAMBA | 18 | 8200 | 13 ms | 203 | under 1 ms |
+| MFO | 12 | 101 | under 1 ms | 101 | under 1 ms |
+| MFO | 14 | 389 | under 1 ms | 122 | under 1 ms |
+| MFO | 16 | 1547 | 2 ms | 488 | under 1 ms |
+| MFO | 18 | 6188 | 8 ms | 0 | under 1 ms |
+
+The phone view is the one in "Layout and mesh per zoom". The arrows draw
+in one call, two triangles each. With `arrows` or `arrowsFor` not set,
+none of this runs.
+
 ## Reproducing
 
 The startup table comes from `node scripts/run-ts.mjs
@@ -340,7 +362,8 @@ which lays each fixture out five times per zoom and keeps the median. The
 pan table comes from `node scripts/run-ts.mjs scripts/bench-rebuild.ts`,
 with `--no-cache` for the uncached columns, `--worker` for what a
 rebuild costs the worker and `--dashed N` for dashed routes; the pan table holds the median of three runs
-of it. Run all three from the repo root.
+of it. The arrow table comes from `node scripts/run-ts.mjs
+scripts/bench-arrows.ts`. Run all four from the repo root.
 
 To check the lane ordering against the best possible order, run
 `scripts/exact-order.py` from the repo root. The library orders lanes with

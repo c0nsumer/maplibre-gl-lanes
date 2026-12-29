@@ -3,6 +3,34 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- `rideProperty` in `LineGraphOptions` makes a route directed: its
+  features say in which order and direction they are ridden, as a race
+  course does. A directed route has one lane on a path, as any route has.
+  Its legs join in riding order, and its direction on an edge is that of
+  its ride: `0` where it is ridden both ways. `LineGraph` holds each
+  directed route's ride in `rides`. A graph with no directed route is
+  built as before.
+- Direction arrows, drawn by the layer on its lanes. The caller decides
+  them: `arrowsFor` says for each edge whether it has arrows, which way
+  they point (or both ways in turn), and whether the row is centered on
+  the edge's lanes or sits on one route's lane. `arrows` sets their
+  color, halo, spacing, size, and shape: one outline or several, so an
+  arrowhead can have pieces and holes. `setArrows` and `setArrowsFor`
+  change them without rebuilding the lanes, and `getArrows` lists the
+  arrows placed. Arrows are off by default.
+- `GraphEdge.drawn`: which way the features on a one-way, `reversible`,
+  or `alternating` path are drawn along the edge.
+
+### Changed
+
+- Where `onewayProperty` is `reversible` or `alternating`, an edge ends
+  where a route's features meet head on, so each piece keeps its own
+  direction. Such a path is still not one-way for the joins.
+
 ## 1.9.0 - 2026-12-25
 
 ### Changed

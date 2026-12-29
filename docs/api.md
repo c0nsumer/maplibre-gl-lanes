@@ -46,6 +46,7 @@ shared ways. GPX tracks and GTFS shapes do not.
 | `snapDegrees` | `1e-7` | Coordinate rounding used to match shared vertices, in degrees. It must be above 0; anything else throws a `RangeError`. |
 | `uniformProperties` | none | Feature properties that must stay the same along an edge, by name. |
 | `onewayProperty` | none | Feature property saying the path is one-way, by name. |
+| `rideProperty` | none | Feature property holding the passes of a directed route, by name. |
 
 `uniformProperties` is how facts about the path itself, rather than the
 route, reach the lanes. Name a property
@@ -74,9 +75,57 @@ direction the route travels. (A `-1` tag only marks the path as one-way.
 Reverse such features before passing them in.) The value splits edges
 where it changes, as a `uniformProperties` entry does. A one-way edge also
 ends where a route's features meet head on or part ways, so each edge has
-one flow. It reaches
-`GraphEdge.properties` only if it is also named in `uniformProperties`.
+one flow. Under a directed route it ends where the features are drawn
+head on, whichever way the ride goes. So does an edge of a `reversible`
+or `alternating` path, which is not one-way for the joins: each piece
+keeps the direction it is drawn in, in `GraphEdge.drawn`. The value
+reaches `GraphEdge.properties` only if it is also named in
+`uniformProperties`.
 The result is kept on the edges, so `filterGraph` keeps it too.
+
+`rideProperty` makes a route directed. A directed route says in which
+order and in which direction it rides its features, as a race course
+does. It has one lane on a path, as any route has. It differs from any
+other route in two ways:
+
+- Its legs join in riding order, not by straightness and not by
+  `onewayProperty`.
+- Its direction on an edge is the direction of its ride, whatever
+  `onewayProperty` says of the path. Where it rides an edge both ways,
+  as on an out-and-back stretch, its direction there is `0`.
+
+The property's value is a list of passes, one for each time the route
+rides the feature: `[first, last, direction]`.
+
+```json
+"ride": [[3, 4, 1], [17, 18, -1]]
+```
+
+- `first` and `last` are whole numbers, 0 or more, that place the pass in the route's
+  riding order, with `last` not below `first`. The ride goes on from a
+  pass to the pass whose `first` is its `last` plus 1, on whichever
+  feature that is. The two are joined only if they meet end to end. A
+  feature that stands for several consecutive steps of the ride gives the
+  first and the last of them. One that stands for a single step repeats
+  the number.
+- `direction` is `1` when the pass rides along the feature's coordinates
+  and `-1` when it rides against them.
+- The value may be the list itself or its JSON text.
+
+Every pass rides the whole feature, so cut a route's features wherever
+its ride enters or leaves a path. An edge also ends where the ride turns
+back on a path it rides both ways. A feature with the property must be a
+LineString. If any feature of a route lacks the property, or carries a
+value that is not such a list, the route is not directed: it is drawn as
+a route with no ride, and a warning names it.
+
+An edge has one direction per route. So an edge ends where a stretch the
+route rides both ways meets one it rides one way. A lane also ends where
+the ride starts, where it stops, and where one leg does not meet the
+next, even in the middle of a path. The ride does not close on its own:
+if the last pass ends where the first begins, the two lane ends meet
+there with no join. Where the ride turns back on a path, the lane ends as
+any lane does.
 
 ### `filterGraph(graph, visible): LineGraph`
 
@@ -92,6 +141,11 @@ from the features.
 | `edges` | `GraphEdge[]` | The runs of shared path. |
 | `routes` | `Map<string, RouteMeta>` | Route metadata by id. |
 | `chains` | `Map<string, RouteChain[]>` | Each route's edges in travel order. |
+| `rides` | `Map<string, RideStep[]>?` | Per directed route: every edge it rides, in riding order, once for each time it rides it. Absent when no route is directed. |
+
+A `RideStep` is `{edge, forward, joined}`. `forward` is `true` when the
+edge is ridden a to b. `joined` is `true` when the ride comes to this
+step from the one before it, at the node the two share.
 
 The graph is mutated in place by design: `orderLanes` writes each edge's
 `order`, and `stabilizeLanes` writes its `baseline`.
@@ -104,11 +158,12 @@ The graph is mutated in place by design: `orderLanes` writes each edge's
 | `a`, `b` | `number` | The nodes at its ends. |
 | `coords` | `Polyline` | Its centerline in Mercator units, flat `[x, y, ...]`. |
 | `routes` | `string[]` | The routes traveling on it, each at most once. |
-| `direction` | `Map<string, number>` | Per route: `1` for a to b, `-1` for b to a, `0` where the route's features cross the edge in both directions. |
+| `direction` | `Map<string, number>` | Per route: `1` for a to b, `-1` for b to a, `0` where the route's features cross the edge in both directions. For a directed route, the direction it is ridden in, and `0` where it is ridden both ways. |
 | `order` | `string[]` | The lane order, left to right traveling a to b. `orderLanes` fills it. |
 | `baseline` | `number?` | Sideways shift of the whole bundle, in lanes, positive to the left of a to b. `stabilizeLanes` fills it. A lane that runs alone holds this shift only next to a junction its route continues through, and follows the path elsewhere. |
 | `properties` | `Record<string, unknown>?` | The `uniformProperties` values along this edge. |
 | `oneway` | `boolean?` | `true` where `onewayProperty` marks the path as one-way. |
+| `drawn` | `number?` | Where `onewayProperty` says the path is one-way, `reversible`, or `alternating`: the way the features on the edge run in their own coordinate order, `1` for a to b, `-1` for b to a. Absent where they disagree. On a one-way edge it is the way the path runs. |
 
 ### `GraphNode`
 
@@ -184,12 +239,14 @@ own, so it stays round where the path bends and at every zoom.
 The pattern runs unbroken along each of a route's chains (see
 `RouteChain`), through the junctions on the way. Where a route forks or
 meets itself, it splits into separate chains, and the pattern restarts at
-the start of each one.
+the start of each one. A directed route's chains follow its ride, and one
+ends where the ride comes to an edge it has already ridden.
 
 ### `RouteChain` and `RouteStep`
 
 `graph.chains` decomposes each route into chains of `{edge, forward}`
 steps, in travel order. `closed` marks a chain that returns to its start.
+A directed route's chain is never closed: its ride has a start and an end.
 `mergeStart` and `mergeEnd` name the edge an open chain's end merges into,
 which is how a lollipop route's loop rejoins its stem.
 
@@ -313,6 +370,8 @@ otherwise pass unnoticed.
 | `smooth` | `true` | Round the bends of centerlines, within 1.5 px of the path, keeping corners. |
 | `openFolds` | `true` | Make room where a path folds back on itself more tightly than its bundle is wide. See `LayoutOptions`. |
 | `laneStyle` | none | Per-edge look. See `LaneStyle`. |
+| `arrows` | none | The look of the direction arrows. See `ArrowOptions`. |
+| `arrowsFor` | none | Which edges have arrows, and which way they point. See `ArrowsFor`. |
 | `cull` | `true` | Only lay out what is near the viewport. |
 | `cullMargin` | `0.5` | How far the built area extends beyond the visible one, in viewport widths and heights. |
 | `worker` | `true` | Build in a worker. |
@@ -389,6 +448,8 @@ deterministic as the render loop, which suits a test.
 | `setGraph(graph)` | The graph. |
 | `setSizes(sizes)` | The sizes callback. |
 | `setLaneStyle(laneStyle \| null)` | The per-edge look, and has the callback read again. |
+| `setArrows(arrows \| null)` | The look of the arrows. `null` turns them off. |
+| `setArrowsFor(arrowsFor \| null)` | The function that decides the arrows, and has it asked again, also when it is the one already set. |
 | `setOpacity(opacity)` | The layer opacity, on the next frame, without a rebuild. |
 | `setCasingColor(css \| null)` | The casing color. `null` removes the casing. |
 | `setHighlight(route \| routes \| null, style?)` | Which routes are lifted. |
@@ -458,6 +519,7 @@ highlighting one route in a bundle hides the route either side of it.
 | `laneFeaturesAsync(options?)` | The same, laid out in the worker. |
 | `queryLane(point, tolerancePx?)` | `LaneHit \| null` for a screen point. |
 | `queryLaneAt(lngLat, zoom, tolerancePx?)` | `LaneHit \| null` for a geographic point. |
+| `getArrows()` | The direction arrows placed on the lanes of the last build. See `ArrowOptions`. |
 
 `getBuildInfo` is the cheap readout, for something that runs every frame.
 `getLayout` turns a worker's answer into lane paths the first time
@@ -601,6 +663,86 @@ when it ran there.
 `fadeReadMs` is what reading the last build's dash pattern into the new
 mesh cost, wherever it ran. After a worker build, `fadeMs` is the upload
 alone. Both are 0 for a build that doesn't fade.
+
+### `ArrowOptions` and `ArrowsFor`
+
+The layer can draw direction arrows on its lanes. The caller decides
+them: `arrowsFor` says, for each edge, whether it has arrows, which way
+they point, and where the row sits. `arrows` is their look. Arrows draw
+when both are set. `arrows: {}` is the default look.
+
+`arrowsFor` is `(edge: GraphEdge) => {direction, route?} | null`:
+
+| Field | What it says |
+|---|---|
+| `direction` | `1` points the arrows from the edge's node `a` to `b`, `-1` from `b` to `a`. `0` is both ways: one arrow each way in turn. |
+| `route` | The row sits on this route's lane. Without it, the row is centered on the edge's lanes: on the middle lane, or between the middle two. A route that is not on the edge gives no arrows. |
+
+`null` or `undefined` is no arrows. What an edge offers to decide by:
+
+- `properties`: the `uniformProperties` values along it.
+- `oneway` and `drawn`: whether the path is one-way, and which way its
+  features are drawn. On a one-way edge `drawn` is the way the path runs.
+- `routes`, and `direction` per route. For a directed route (one in the
+  graph's `rides`), `direction` is the way it rides the edge: `1`, `-1`,
+  or `0` for both ways.
+
+The layer asks once for each edge of the graph, and keeps the answers. It
+asks again after `setArrowsFor` and after `setGraph`. So if the answers
+depend on anything else (eg: a selected route, the day), call
+`setArrowsFor` again when that changes, with the same function if it is
+the same. Neither `setArrows` nor `setArrowsFor` rebuilds the lanes.
+
+After `setGraph` with another graph, the old graph's lanes stay on screen
+until the new ones are built, with the arrows they had. The function is
+not asked about the old graph's edges again. So if `setArrowsFor` is
+called in that time, no arrows draw until the new lanes are built.
+
+If the function throws, the layer reports it on the console once and
+draws no arrows until `setArrowsFor` or `setGraph` is called.
+If a `size` function throws, the layer reports that once too, and draws
+no arrows until `setArrows` is called.
+
+| Option | Default | What it does |
+|---|---|---|
+| `color` | `'#ffffff'` | CSS color of the arrowhead. |
+| `haloColor` | `'#333333'` | CSS color of its halo. |
+| `spacing` | `80` | Distance between arrows along a run, in pixels. |
+| `size` | 8 at z12 and below, 10.4 at z14, 14.4 at z18 and above | The height of the arrow's box in pixels: a number, or a function of the zoom. Under 1 draws no arrows. |
+| `haloWidth` | `0.125` | The halo's width, as a share of `size`. |
+| `shape` | a notched chevron | The arrowhead: an `ArrowOutline`, or a list of them. |
+
+An `ArrowOutline` is a polygon of 3 or more points `[x, y]`, in units of
+`size`, about the arrow's center, pointing to +x. Its sides are straight,
+so a curve is given as points along it. A `shape` holds 32 points at most
+over all its outlines. Several outlines draw as one shape with one halo:
+side by side they are separate pieces (eg: a double chevron), and one
+inside another is a hole. The halo follows the shape at a constant
+distance, so its corners are round. With a `haloWidth` of 0 there is no
+halo. The default is
+`[[0.44, 0], [-0.36, 0.42], [-0.18, 0], [-0.36, -0.42]]`.
+
+The arrows are placed along the drawn lanes, so they sit on a lane where
+it is offset in a bundle. The spacing runs from edge to edge along the
+chain of the route whose lane the row is on (for a centered row, the
+middle lane's route), for as long as the answers agree: the same
+direction along the chain, and both centered or both on that route. So a
+path cut into many short edges has the arrows its whole length holds. A
+run shorter than the spacing gets one arrow at its middle, and none if it
+cannot hold the arrowhead. A run asked for both ways gets two or none.
+The places are fixed along each run at a zoom, so the arrows hold still
+while the map pans. The size is that of the zoom the lanes were built
+for. An edge merged into its junction at a low zoom has no lanes and no
+arrows.
+
+The arrows draw above every lane, at the layer's opacity, whatever the
+highlight is. They are part of the layer's own drawing: they take no part
+in MapLibre's label placement, and a layer above draws over them.
+
+`getArrows()` returns the arrows of the lanes now built, which cover more
+than the viewport: `{edge, route, lngLat, bearing}` each. `route` is
+`null` in a centered row. `bearing` is the way the arrow points, in
+degrees clockwise from north.
 
 ### `LaneStyle`
 

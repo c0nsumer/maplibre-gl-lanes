@@ -3,7 +3,7 @@ import * as maplibregl from 'maplibre-gl';
 import {Protocol} from 'pmtiles';
 import {layers, namedFlavor} from '@protomaps/basemaps';
 import type {FeatureCollection, Feature} from 'geojson';
-import {buildLineGraph, filterGraph, orderLanesAsync, snapshotLaneOrders, seedFromSnapshot, LaneLayer, type LineGraph, type SizesAtZoom} from 'maplibre-gl-lanes';
+import {buildLineGraph, filterGraph, orderLanesAsync, snapshotLaneOrders, seedFromSnapshot, LaneLayer, type ArrowsFor, type LineGraph, type SizesAtZoom} from 'maplibre-gl-lanes';
 // Not part of the package: the native line-offset baseline needs a lane's
 // offset, and the console probes need the worker's transfer form.
 import {laneOffset} from '../src/core/layout';
@@ -129,7 +129,26 @@ async function main() {
         for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
         return {color: trailPalette[h % trailPalette.length]};
     };
-    const layer = new LaneLayer({id: 'lanes', graph, sizes: styleAt, casingColor: '#2a2a2a', smooth: params.get('smooth') !== '0', cull: params.get('cull') !== '0', worker: params.get('worker') !== '0', laneStyle: params.get('color') === 'trail' ? byTrail : undefined});
+    // The demo's rule for direction arrows. A lifted route shows its own direction on its
+    // lane. Otherwise an edge shows a direction only where every route on it runs the same
+    // way, in one row centered on its lanes.
+    let lifted: string | null = null;
+    const arrowsFor: ArrowsFor = (edge) => {
+        if (lifted !== null) {
+            const way = edge.direction.get(lifted);
+            return way === 1 || way === -1 ? {direction: way, route: lifted} : null;
+        }
+        let shared: 1 | -1 | undefined;
+        for (const route of edge.routes) {
+            const way = edge.direction.get(route);
+            if ((way !== 1 && way !== -1) || (shared !== undefined && way !== shared)) return null;
+            shared = way;
+        }
+        return shared === undefined ? null : {direction: shared};
+    };
+    // No arrows below z14, where a lane is narrower than an arrowhead is worth reading.
+    const arrows = {size: (z: number) => (z < 14 ? 0 : z >= 18 ? 14.4 : 10.4 + (z - 14))};
+    const layer = new LaneLayer({id: 'lanes', graph, arrows, arrowsFor, sizes: styleAt, casingColor: '#2a2a2a', smooth: params.get('smooth') !== '0', cull: params.get('cull') !== '0', worker: params.get('worker') !== '0', laneStyle: params.get('color') === 'trail' ? byTrail : undefined});
 
     const stats = document.getElementById('stats')!;
     const where = params.get('worker') !== '0' ? 'worker' : 'render thread';
@@ -260,15 +279,6 @@ async function main() {
             layout: {'symbol-placement': 'line', 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 11, 'symbol-spacing': 400, 'text-max-angle': 25},
             paint: {'text-color': '#111', 'text-halo-color': 'rgba(255,255,255,0.9)', 'text-halo-width': 1.5},
         });
-        // Lane features run in the direction of travel, so a line-placed
-        // chevron points the right way; two-way pieces carry direction 0.
-        map.addLayer({
-            id: 'lane-chevrons', type: 'symbol', source: 'lane-labels',
-            minzoom: 14,
-            filter: ['==', ['get', 'direction'], 1],
-            layout: {'symbol-placement': 'line', 'text-field': '\u203a', 'text-font': ['Noto Sans Regular'], 'text-size': 16, 'symbol-spacing': 90, 'text-keep-upright': false, 'text-allow-overlap': true, 'text-offset': [0, -0.15]},
-            paint: {'text-color': '#ffffff', 'text-halo-color': 'rgba(0,0,0,0.6)', 'text-halo-width': 0.8},
-        });
         // moveend covers moves too small to rebuild; setOnBuild covers a
         // worker build that lands after the map stopped.
         const refreshLabels = () => (map.getSource('lane-labels') as maplibregl.GeoJSONSource).setData(layer.laneFeatures());
@@ -302,6 +312,8 @@ async function main() {
             // Shift-click lifts every route on the path, such as a road that
             // several relations share.
             const lift = !hit ? null : ev.originalEvent.shiftKey ? hit.routes : hit.route;
+            lifted = typeof lift === 'string' ? lift : null;
+            layer.setArrowsFor(arrowsFor);
             layer.setHighlight(lift, {dim: 0.6, haloWidth: (z) => (z <= 12 ? 3 : z >= 18 ? 9 : 3 + (z - 12)) });
         });
         map.on('mousemove', (ev) => {

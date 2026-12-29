@@ -13,7 +13,7 @@ route joins or leaves a bundle it does so with a smooth curve on the
 correct side. It works for trail systems, bus and rail lines, cycling
 routes, or anything else that shares geometry.
 
-[![Five routes sharing a path as ordered parallel lanes on the RAMBA trail network in Ishpeming, Michigan. At the junction the bundle fans out, each route curving to its own trail; two routes carry on together through a set of switchbacks, holding their spacing around every corner.](docs/images/junction.png)](https://c0nsumer.github.io/maplibre-gl-lanes/)
+[![Five routes sharing a path as ordered parallel lanes on the RAMBA trail network in Ishpeming, Michigan. At the junction the bundle fans out, each route curving to its own trail; two routes carry on together through a set of switchbacks, holding their spacing around every corner. White direction arrows sit in the center of a four-lane bundle, on one route's lane where two routes run side by side, on routes running alone, and on one short dotted trail.](docs/images/junction.png)](https://c0nsumer.github.io/maplibre-gl-lanes/)
 
 - `docs/api.md` is the API reference: every export, with its defaults.
 - `docs/algorithms.md` explains how it works and the research it builds on.
@@ -186,6 +186,34 @@ uses. `docs/api.md` covers the rest: every option and setter, build
 timing, `laneFeaturesAsync` for a whole route regardless of the viewport,
 `getLayout` and `getBuildInfo`, the snapshot calls that cache a lane
 order, and the renderer-agnostic layout core.
+
+### Direction arrows
+
+The layer can draw direction arrows on its lanes. Your map decides them:
+`arrowsFor` is asked about each edge of the graph, and says which way its
+arrows point. `arrows` is their look, and `{}` is the default: a white
+chevron with a dark halo.
+
+![A trail network with one route drawn in yellow along winding one-way paths. White arrows sit on its lanes at even spacing and point the way each path runs. The two-way paths of the other routes have no arrows.](docs/images/arrows.png)
+
+```ts
+const graph = buildLineGraph(features, {routeProperty: 'route_id', onewayProperty: 'oneway', uniformProperties: ['oneway']});
+await orderLanesAsync(graph);
+const layer = new LaneLayer({
+    id: 'routes',
+    graph,
+    sizes: (zoom) => ({spacing: 8, width: 7, casingWidth: 1}),
+    arrows: {},
+    // Arrows on one-way paths, pointing the way they are drawn.
+    arrowsFor: (edge) => (edge.oneway && edge.drawn ? {direction: edge.drawn} : null),
+});
+```
+
+The arrows keep their spacing along a path, whatever edges it is cut
+into. An answer can also name a route, to put the row on that route's
+lane, and `rideProperty` gives a route that is ridden one way (eg: a race
+course) a direction on every edge. `docs/api.md` has both, and the
+arrowhead's `shape`.
 
 ## Limitations
 

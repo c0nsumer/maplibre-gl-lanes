@@ -14,6 +14,7 @@ import type {LayoutRequest, LayoutResponse} from '../worker/lanes.worker.js';
 import type {Bounds} from '../core/geometry.js';
 import {tessellate, parseColor, splitRanges, TessellateCache, FLOATS_PER_VERTEX, END_STEP, END_CAP, END_CAP_SPAN, END_RIBBON, END_ACROSS, END_LIMIT_ZERO, END_NO_LIMIT, cutsDashes, type Mesh} from './tessellate.js';
 import {alongFromSource} from './fade.js';
+import {planArrows, placeArrows, resolveArrows, ARROW_FLOATS, MAX_SHAPE_POINTS, type Arrow, type ArrowMesh, type ArrowOptions, type ArrowPlan, type ArrowsFor, type ResolvedArrows} from './arrows.js';
 
 // Comments stay out of the shader strings, which ship as written.
 
@@ -358,6 +359,10 @@ export interface LaneLayerOptions {
      * to have it read again.
      */
     laneStyle?: LaneStyle;
+    /** The look of the direction arrows (see `ArrowOptions`). They draw when `arrowsFor` is set too. */
+    arrows?: ArrowOptions | null;
+    /** Which edges have arrows, and which way they point (see `ArrowsFor`). */
+    arrowsFor?: ArrowsFor | null;
     /** Only lay out what is near the viewport. Default true. */
     cull?: boolean;
     /** With `cull`: margin beyond the viewport, in viewport widths and heights. Default 0.5. */
@@ -581,7 +586,7 @@ export class LaneLayer implements CustomLayerInterface {
      * mesh keeps drawing until the new build lands, so it needs its own tile, and queries
      * on the old layout need the old graph's edges.
      */
-    private builtWith: {graph: LineGraph; tile: {z: number; x: number; y: number}; unitsPerMercator: number} | null = null;
+    private builtWith: {graph: LineGraph; tile: {z: number; x: number; y: number}; origin: [number, number]; unitsPerMercator: number} | null = null;
     private dirty = true;
     private graph: LineGraph;
     private sizes: SizesAtZoom;
@@ -591,6 +596,15 @@ export class LaneLayer implements CustomLayerInterface {
     private smooth: boolean;
     private openFolds: boolean;
     private laneStyle: LaneStyle | null;
+    private arrows: ResolvedArrows | null;
+    private arrowsFor: ArrowsFor | null;
+    /** The caller's answers for a graph, kept until it is to be asked again. */
+    private arrowPlan: {graph: LineGraph; plan: ArrowPlan} | null = null;
+    /** The arrows of the mesh on screen, placed again when it or what they show changes. */
+    private arrowMesh: ArrowMesh | null = null;
+    private arrowsUploaded = false;
+    private arrowBuffers: {vertices: WebGLBuffer; indices: WebGLBuffer} | null = null;
+    private arrowPrograms = new Map<string, ArrowProgram | null>();
     private cull: boolean;
     private cullMargin: number;
     private useWorker: boolean;
@@ -626,6 +640,8 @@ export class LaneLayer implements CustomLayerInterface {
         this.smooth = opts.smooth ?? true;
         this.openFolds = opts.openFolds ?? true;
         this.laneStyle = opts.laneStyle ?? null;
+        this.arrows = opts.arrows ? resolveArrows(opts.arrows) : null;
+        this.arrowsFor = opts.arrowsFor ?? null;
         this.cull = opts.cull ?? true;
         this.cullMargin = opts.cullMargin ?? 0.5;
         this.useWorker = opts.worker ?? true;
@@ -651,6 +667,9 @@ export class LaneLayer implements CustomLayerInterface {
         this.session = nextSession++;
         this.sentGraph = false;
         this.looksDirty = true;
+        // The same graph object is asked about again. Another graph's plan is dropped when
+        // its lanes land; until then the old lanes keep the arrows they were asked for.
+        if (this.arrowPlan?.graph === graph) this.arrowPlan = null;
         this.computeOrigin();
         this.dirty = true;
         this.map?.triggerRepaint();
@@ -665,6 +684,70 @@ export class LaneLayer implements CustomLayerInterface {
         this.fullPending.clear();
         this.dirty = true;
         this.map?.triggerRepaint();
+    }
+
+    /** Restyle the direction arrows, or with null turn them off. The lanes are not rebuilt. */
+    setArrows(arrows: ArrowOptions | null): void {
+        this.arrows = arrows ? resolveArrows(arrows) : null;
+        this.arrowMesh = null;
+        this.map?.triggerRepaint();
+    }
+
+    /**
+     * Change or remove the function that says which edges have arrows. It is asked again for
+     * every edge, also when it is the function already set: what it reads may have changed.
+     * The lanes are not rebuilt.
+     */
+    setArrowsFor(arrowsFor: ArrowsFor | null): void {
+        this.arrowsFor = arrowsFor;
+        this.arrowPlan = null;
+        this.arrowMesh = null;
+        this.map?.triggerRepaint();
+    }
+
+    /** The arrows of the mesh on screen: those of the built area, not only of the viewport. */
+    getArrows(): Arrow[] {
+        return this.placedArrows()?.arrows ?? [];
+    }
+
+    private placedArrows(): ArrowMesh | null {
+        const frame = this.builtWith;
+        if (!this.arrows || !this.arrowsFor || !frame || !this.built) return null;
+        if (!this.arrowMesh) {
+            const layout = this.getLayout();
+            if (!layout) return null;
+            if (this.arrowPlan?.graph !== frame.graph) {
+                // After `setGraph`, the lanes on screen are the old graph's until the new ones
+                // are built. The function is the caller's for the graph now set, so it is not
+                // asked about that old graph's edges: no arrows until the new lanes land.
+                if (frame.graph !== this.graph) return null;
+                let plan: ArrowPlan;
+                try {
+                    plan = planArrows(frame.graph, this.arrowsFor);
+                } catch (err) {
+                    // This runs in the middle of a frame. Thrown on, the error would leave
+                    // the GL state half set for MapLibre's next layer, on every frame.
+                    console.error('maplibre-gl-lanes: `arrowsFor` threw, so no arrows are drawn:', err);
+                    plan = new Map();
+                }
+                this.arrowPlan = {graph: frame.graph, plan};
+            }
+            const place = (style: ResolvedArrows) => placeArrows(layout.paths, frame.graph, this.arrowPlan!.plan, style, {
+                zoom: this.built!.zoom, scale: layout.scale, origin: frame.origin, unitsPerMercator: frame.unitsPerMercator,
+            });
+            try {
+                this.arrowMesh = place(this.arrows);
+            } catch (err) {
+                // The caller's `size` function runs in there, in the middle of a frame, as
+                // `arrowsFor` does above. A size of 0 from here on keeps it from being called,
+                // and reported, again on every build until `setArrows`.
+                console.error('maplibre-gl-lanes: the arrow `size` function threw, so no arrows are drawn:', err);
+                this.arrows = {...this.arrows, size: () => 0};
+                this.arrowMesh = place(this.arrows);
+            }
+            this.arrowsUploaded = false;
+        }
+        return this.arrowMesh;
     }
 
     /** Change or remove the per-edge styling (see `LaneLayerOptions.laneStyle`). */
@@ -1066,6 +1149,14 @@ export class LaneLayer implements CustomLayerInterface {
         this.programs.clear();
         for (const b of [this.vbo, this.cbo, this.ibo, this.obo]) if (b) gl.deleteBuffer(b);
         this.vbo = this.cbo = this.ibo = this.obo = null;
+        for (const p of this.arrowPrograms.values()) {
+            if (!p) continue;
+            gl.deleteProgram(p.program);
+            gl.deleteVertexArray(p.vao);
+        }
+        this.arrowPrograms.clear();
+        if (this.arrowBuffers) for (const b of Object.values(this.arrowBuffers)) gl.deleteBuffer(b);
+        this.arrowBuffers = null;
         const share = offscreens.get(gl);
         if (share && --share.users <= 0) {
             if (share.target) releaseOffscreen(gl, share.target);
@@ -1384,6 +1475,7 @@ export class LaneLayer implements CustomLayerInterface {
     }
 
     private upload(mesh: Mesh): void {
+        this.arrowMesh = null;
         const gl = this.gl!;
         // Between frames MapLibre's last VAO is still bound and would take the index buffer.
         gl.bindVertexArray(null);
@@ -1395,7 +1487,7 @@ export class LaneLayer implements CustomLayerInterface {
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.DYNAMIC_DRAW);
         this.mesh = mesh;
         // Both callers upload only builds of the current graph: onLayout drops other sessions.
-        this.builtWith = {graph: this.graph, tile: this.tile, unitsPerMercator: this.unitsPerMercator};
+        this.builtWith = {graph: this.graph, tile: this.tile, origin: this.origin, unitsPerMercator: this.unitsPerMercator};
     }
 
     render(anyGl: AnyGlContext, args: LaneRenderArgs): void {
@@ -1416,7 +1508,6 @@ export class LaneLayer implements CustomLayerInterface {
         if (!shader.use('solid')) return;
         // MapLibre 6 passes `getProjectionData`; 5.x has it on the transform.
         // Both read only `canonical` and `wrap`, so a literal tile id serves.
-        type ProjectionData = ReturnType<CustomRenderMethodInput['getProjectionData']>;
         const tileID = {canonical: frame.tile, wrap: 0};
         const pd: ProjectionData = args.getProjectionData
             ? args.getProjectionData({tileID, applyGlobeMatrix: true})
@@ -1587,12 +1678,73 @@ export class LaneLayer implements CustomLayerInterface {
             this.depthAt(gl, 0);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
+        this.drawArrows(gl, args.shaderData, pd, unitsPerPx, dpr);
         // As MapLibre set it, since the next layer may be another custom layer.
         gl.depthFunc(gl.LEQUAL);
         gl.depthMask(false);
         gl.depthRange(this.depthBase, this.depthBase);
         gl.bindVertexArray(null);
         if (fade) this.map.triggerRepaint();
+    }
+
+    /**
+     * The arrows go over every lane, in one draw: each is a square whose fragments measure
+     * their distance to the arrowhead's outline, so the halo follows it at one width with round
+     * corners, and both edges are smooth at any size.
+     */
+    private drawArrows(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData'], pd: ProjectionData, unitsPerPx: number, dpr: number): void {
+        const style = this.arrows;
+        const mesh = this.placedArrows();
+        if (!style || !mesh || !mesh.arrows.length) return;
+        if (!this.arrowBuffers) {
+            this.arrowBuffers = {vertices: gl.createBuffer()!, indices: gl.createBuffer()!};
+            this.arrowsUploaded = false;
+        }
+        const buffers = this.arrowBuffers;
+        if (!this.arrowsUploaded) {
+            gl.bindVertexArray(null);
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffers.vertices);
+            gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.DYNAMIC_DRAW);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers.indices);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.DYNAMIC_DRAW);
+            this.arrowsUploaded = true;
+        }
+        const name = shaderData.variantName;
+        let entry = this.arrowPrograms.get(name);
+        if (entry === undefined) {
+            entry = null;
+            try {
+                entry = buildArrowProgram(gl, shaderData, buffers);
+            } catch (err) {
+                console.error(`maplibre-gl-lanes: arrows will not draw in the ${name} projection:`, err);
+            }
+            this.arrowPrograms.set(name, entry);
+        }
+        if (!entry) return;
+        gl.useProgram(entry.program);
+        const u = entry.uniforms;
+        gl.uniformMatrix4fv(u.u_projection_matrix, false, pd.mainMatrix as Float32List);
+        gl.uniformMatrix4fv(u.u_projection_fallback_matrix, false, pd.fallbackMatrix as Float32List);
+        gl.uniform4f(u.u_projection_tile_mercator_coords, ...pd.tileMercatorCoords);
+        gl.uniform4f(u.u_projection_clipping_plane, ...pd.clippingPlane);
+        gl.uniform1f(u.u_projection_transition, pd.projectionTransition);
+        gl.uniform1f(u.u_units_per_px, unitsPerPx);
+        gl.uniform1f(u.u_size, mesh.size);
+        gl.uniform1f(u.u_halo, style.haloWidth * mesh.size);
+        gl.uniform4fv(u.u_fill, rgba(style.color));
+        gl.uniform4fv(u.u_halo_color, rgba(style.haloColor));
+        gl.uniform1f(u.u_blur, 1 / dpr);
+        gl.uniform1f(u.u_opacity, this.opacity);
+        gl.uniform4fv(u.u_shape, style.shape);
+        gl.uniform1i(u.u_count, style.shape.length / 4);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(false);
+        this.depthAt(gl, 0);
+        gl.bindVertexArray(entry.vao);
+        gl.drawElements(gl.TRIANGLES, mesh.indices.length, gl.UNSIGNED_INT, 0);
+        gl.bindVertexArray(null);
     }
 
     /** Draw at an offset behind this layer's depth, in units of the gap (see `DEPTH_GAP`). */
@@ -1823,6 +1975,121 @@ type ShaderVariant = ShaderKind | 'dash-fade' | 'ends-fade';
 
 /** Every way the fragment shader is compiled. */
 export const SHADER_VARIANTS: ShaderVariant[] = ['solid', 'dash', 'ends', 'dash-fade', 'ends-fade'];
+
+type ProjectionData = ReturnType<CustomRenderMethodInput['getProjectionData']>;
+
+interface ArrowProgram {
+    program: WebGLProgram;
+    vao: WebGLVertexArrayObject;
+    uniforms: Record<string, WebGLUniformLocation | null>;
+}
+
+const ARROW_VERTEX_BODY = `
+in vec2 a_anchor;
+in vec2 a_delta;
+in vec2 a_local;
+uniform float u_units_per_px;
+out vec2 v_local;
+out float v_depth;
+void main() {
+    float thickness = projectLineThickness(a_anchor.y);
+    gl_Position = projectTile(a_anchor + a_delta * (u_units_per_px * thickness));
+    v_depth = gl_Position.z / gl_Position.w;
+    v_local = a_local;
+}`;
+
+const ARROW_FRAGMENT_BODY = `
+in vec2 v_local;
+in float v_depth;
+uniform vec4 u_fill;
+uniform vec4 u_halo_color;
+uniform vec4 u_shape[${MAX_SHAPE_POINTS}];
+uniform int u_count;
+uniform float u_size;
+uniform float u_halo;
+uniform float u_blur;
+uniform float u_opacity;
+out vec4 fragColor;
+// Signed distance to the shape, in units of the size. A point is inside when a line from it
+// crosses the sides an odd number of times, so an outline within another is a hole.
+float outline(vec2 p) {
+    float d = 1e9;
+    float s = 1.0;
+    for (int i = 0; i < ${MAX_SHAPE_POINTS}; i++) {
+        if (i >= u_count) break;
+        vec2 vi = u_shape[i].xy;
+        vec2 vj = u_shape[i].zw;
+        vec2 e = vj - vi;
+        vec2 w = p - vi;
+        vec2 b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bvec3 c = bvec3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) s = -s;
+    }
+    return s * sqrt(d);
+}
+void main() {
+#ifdef GLOBE
+    if (v_depth > 1.0) discard;
+#endif
+    float d = outline(v_local) * u_size;
+    float fill = clamp(0.5 - d / u_blur, 0.0, 1.0);
+    float cover = clamp(0.5 - (d - u_halo) / u_blur, 0.0, 1.0);
+    // The halo is what is covered and not filled, each color with its own alpha: so no halo
+    // color shows at the edge of an arrowhead with no halo, or through a translucent one.
+    vec4 color = vec4(u_fill.rgb * u_fill.a, u_fill.a) * fill
+        + vec4(u_halo_color.rgb * u_halo_color.a, u_halo_color.a) * max(cover - fill, 0.0);
+    fragColor = color * u_opacity;
+}`;
+
+/** The arrow shaders as they are compiled, for a check that they compile. */
+export function arrowSources(shaderData: {vertexShaderPrelude: string; define: string}): {vertex: string; fragment: string} {
+    return {
+        vertex: `#version 300 es\nprecision highp float;\n${shaderData.vertexShaderPrelude}\n${shaderData.define}\n${ARROW_VERTEX_BODY}`,
+        fragment: `#version 300 es\nprecision highp float;\n${shaderData.define}\n${ARROW_FRAGMENT_BODY}`,
+    };
+}
+
+function buildArrowProgram(gl: WebGL2RenderingContext, shaderData: CustomRenderMethodInput['shaderData'], buffers: {vertices: WebGLBuffer; indices: WebGLBuffer}): ArrowProgram {
+    const src = arrowSources(shaderData);
+    const vs = compile(gl, gl.VERTEX_SHADER, src.vertex);
+    let fs: WebGLShader;
+    try {
+        fs = compile(gl, gl.FRAGMENT_SHADER, src.fragment);
+    } catch (err) {
+        gl.deleteShader(vs);
+        throw err;
+    }
+    const program = gl.createProgram()!;
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(program);
+        gl.deleteProgram(program);
+        throw new Error(`program link failed: ${log}`);
+    }
+    const uniforms: Record<string, WebGLUniformLocation | null> = {};
+    for (const u of ['u_units_per_px', 'u_size', 'u_halo', 'u_blur', 'u_opacity', 'u_shape', 'u_count', 'u_fill', 'u_halo_color',
+        'u_projection_matrix', 'u_projection_tile_mercator_coords', 'u_projection_clipping_plane', 'u_projection_transition', 'u_projection_fallback_matrix']) {
+        uniforms[u] = gl.getUniformLocation(program, u);
+    }
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.vertices);
+    const stride = ARROW_FLOATS * 4;
+    for (const [name, offset] of [['a_anchor', 0], ['a_delta', 8], ['a_local', 16]] as [string, number][]) {
+        const loc = gl.getAttribLocation(program, name);
+        if (loc < 0) continue;
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, stride, offset);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers.indices);
+    gl.bindVertexArray(null);
+    return {program, vao, uniforms};
+}
 
 /**
  * The fragment shader of one variant. Exported for `scripts/smoke-pages.mjs`, which compiles

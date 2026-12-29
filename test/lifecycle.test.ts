@@ -4,7 +4,7 @@
  * from the first still in hand. What is checked here is what the layer asks of the context and
  * the map across that: that it draws from the buffers it fills, and leaves nothing behind.
  */
-import {describe, it, expect} from 'vitest';
+import {describe, it, expect, vi} from 'vitest';
 import {buildLineGraph} from '../src/core/graph';
 import {orderLanes} from '../src/core/order';
 import {LaneLayer, type LaneRenderArgs} from '../src/render/layer';
@@ -180,5 +180,96 @@ describe('the depth MapLibre gives the layer', () => {
         layer.render(gl, args);
         // Left at 0, the lanes would pass the depth test over every opaque layer above them.
         expect(ranges[ranges.length - 1]).toBe(0.75);
+    });
+});
+
+describe('direction arrows', () => {
+    it('asks about each edge once, again when told to or given a graph, and leaves nothing behind', () => {
+        let asked = 0;
+        const arrowsFor = () => {
+            asked++;
+            return {direction: 1 as const};
+        };
+        const layer = new LaneLayer({id: 'lanes', graph, sizes: () => ({spacing: 8, width: 6, casingWidth: 1}), worker: false, arrows: {}, arrowsFor});
+        expect(layer.getArrows()).toEqual([]);
+        const t = trackingGl();
+        const map = mapStub();
+        layer.onAdd(map, t.gl);
+        layer.render(t.gl, args);
+        const edges = graph.edges.length;
+        expect(asked).toBe(edges);
+        expect(layer.getArrows().length).toBeGreaterThan(0);
+        expect(layer.getArrows().every((a) => a.route === null && graph.edges[a.edge] !== undefined)).toBe(true);
+        layer.render(t.gl, args);
+        expect(asked).toBe(edges);
+        layer.setArrowsFor(arrowsFor);
+        layer.render(t.gl, args);
+        expect(asked).toBe(2 * edges);
+        // The same graph, as after ordering it again in place: its middle lanes may have moved.
+        layer.setGraph(graph);
+        layer.render(t.gl, args);
+        expect(asked).toBe(3 * edges);
+        // A function that throws is reported, and the frame is finished without arrows.
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        layer.setArrowsFor(() => {
+            throw new Error('boom');
+        });
+        expect(() => layer.render(t.gl, args)).not.toThrow();
+        expect(error).toHaveBeenCalledTimes(1);
+        expect(layer.getArrows()).toEqual([]);
+        // So is a `size` function that throws: once, however many frames follow.
+        layer.setArrowsFor(() => ({direction: 1}));
+        layer.setArrows({size: () => {
+            throw new Error('boom');
+        }});
+        expect(() => layer.render(t.gl, args)).not.toThrow();
+        layer.render(t.gl, args);
+        expect(error).toHaveBeenCalledTimes(2);
+        expect(layer.getArrows()).toEqual([]);
+        layer.setArrows({});
+        layer.render(t.gl, args);
+        expect(layer.getArrows().length).toBeGreaterThan(0);
+        error.mockRestore();
+        // A new graph and a function for it: the function is never asked about the old
+        // graph's edges, whose lanes are on screen until the new ones are built.
+        const next = buildLineGraph([line('C', [[0, 0], [0.01, 0.002]])]);
+        orderLanes(next);
+        const seen = new Set<unknown>();
+        layer.setGraph(next);
+        layer.setArrowsFor((edge) => {
+            seen.add(edge);
+            return {direction: 1};
+        });
+        expect(layer.getArrows()).toEqual([]);
+        expect(seen.size).toBe(0);
+        layer.render(t.gl, args);
+        expect([...seen].every((edge) => next.edges.includes(edge as (typeof next.edges)[number]))).toBe(true);
+        expect(seen.size).toBe(next.edges.length);
+        layer.setGraph(graph);
+        layer.setArrowsFor(arrowsFor);
+        layer.render(t.gl, args);
+        layer.setArrows(null);
+        expect(layer.getArrows()).toEqual([]);
+        layer.setArrows({});
+        // After a lost context MapLibre sets the style again, and the map adds the layer to
+        // it with no `onRemove` between: the arrows draw from programs and buffers of the
+        // new context, and nothing of the old one is left.
+        const restored = trackingGl();
+        layer.onAdd(map, restored.gl);
+        layer.render(restored.gl, args);
+        for (const set of Object.values(t.live)) expect(set.size).toBe(0);
+        expect(layer.getArrows().length).toBeGreaterThan(0);
+        const programs = restored.live.programs.size;
+        layer.setArrows(null);
+        layer.onRemove(map, restored.gl);
+        layer.onAdd(map, restored.gl);
+        layer.render(restored.gl, args);
+        // With arrows off there is one program fewer: the one that drew them.
+        expect(restored.live.programs.size).toBe(programs - 1);
+        layer.setArrows({});
+        layer.setArrowsFor(null);
+        expect(layer.getArrows()).toEqual([]);
+        layer.onRemove(map, restored.gl);
+        for (const set of Object.values(restored.live)) expect(set.size).toBe(0);
     });
 });

@@ -35,7 +35,7 @@ one into your own project:
 |---|---|
 | `bundler/` | The smallest app that draws lanes, with a bundler and TypeScript. |
 | `script/` | The same, as a classic `<script>` tag with no bundler. |
-| `labels/` | Route names and direction arrows along the lanes, from `laneFeatures`. |
+| `labels/` | Direction arrows drawn by the layer (`arrows`, `arrowsFor`), and route names along the lanes from `laneFeatures`. |
 | `highlight/` | `queryLane` on a click, `setHighlight` to lift the route, a popup on the lane. |
 | `path-colors/` | `laneStyle` coloring lanes by a property of the path, not by route. |
 | `snapshot-cache/` | `snapshotLaneOrders` stored in localStorage and reapplied. |
