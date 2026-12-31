@@ -14,6 +14,7 @@ import {buildLineGraph} from '../src/core/graph';
 import {orderLanes} from '../src/core/order';
 import {stabilizeLanes} from '../src/core/baselines';
 import {layoutAtZoom, type SizesAtZoom} from '../src/core/layout';
+import {stackingOrder} from '../src/core/stacking';
 import {tessellate} from '../src/render/tessellate';
 import type {Bounds} from '../src/core/geometry';
 
@@ -41,6 +42,10 @@ for (const fixture of fixtures) {
     const graph = buildLineGraph(fc.features, {routeProperty: 'route_id', colorProperty: 'route_colour', nameProperty: 'route_name'});
     orderLanes(graph);
     stabilizeLanes(graph, {});
+    // Timed apart from the layouts: the first layout of a graph pays for it and the rest reuse it.
+    const orderStart = performance.now();
+    stackingOrder(graph);
+    const orderMs = performance.now() - orderStart;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const n of graph.nodes) {
         minX = Math.min(minX, n.x);
@@ -50,6 +55,7 @@ for (const fixture of fixtures) {
     }
     const origin: [number, number] = [minX, minY];
     console.log(`\n${fixture}: ${graph.nodes.length} nodes, ${graph.edges.length} edges, ${graph.routes.size} routes`);
+    console.log(`drawing order, once per graph: ${orderMs.toFixed(1)} ms`);
     console.log('| Zoom | Full layout | Path vertices | Merged edges | Mesh build | Mesh vertices | Mesh size | Culled layout, phone view |');
     console.log('|---|---|---|---|---|---|---|---|');
     for (const zoom of [12, 14, 16, 18]) {

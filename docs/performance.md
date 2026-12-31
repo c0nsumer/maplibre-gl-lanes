@@ -115,6 +115,11 @@ is up to 4 ms faster at each of these zooms. MFO's is up to 4 ms faster,
 and 10 ms faster at z18, where its lines are longest in pixels. The culled
 phone view does not change.
 
+The first layout of a graph also works out the drawing order (see
+`docs/algorithms.md`). That is done once and kept for every later layout
+of the graph: 20 ms for RAMBA, 2 ms for the example fixture and 1 ms for
+MFO. `scripts/bench-layout.ts` prints it apart from the table.
+
 "Merged edges" are the edges too short for their junctions at that zoom,
 which are drawn as part of the junction (see `docs/algorithms.md`,
 layout). At overview zooms most short edges merge; by z18 almost none do.

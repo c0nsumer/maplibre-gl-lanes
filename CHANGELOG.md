@@ -3,6 +3,55 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- `GraphEdge.direction` is typed `Map<string, 1 | -1 | 0>`, where it was
+  `Map<string, number>`. It never held another value. An `arrowsFor`
+  callback written in TypeScript can return `edge.direction.get(route)`
+  as its `direction` with no cast, once it has ruled out `undefined`.
+  Code that assigns `edge.direction` to a `Map<string, number>` of its
+  own no longer type checks. The built JavaScript is the same.
+- The drawing order is now one order for the graph, the same at every
+  zoom, lane size, and viewport. It was chosen again at each zoom from
+  the lane ends the layout had at that zoom, so near-equal orders traded
+  places and a route could pop above another as the map zoomed.
+  `Layout.drawOrder` holds the same order in every layout of a graph.
+- Every route that meets another is now put in order by the search. Only
+  the routes that crossed a group of lanes were searched, and the rest
+  were sorted by how many of their lanes ended under a bundle. Fewer
+  lane ends are drawn over a passing route.
+- A lane end counts for less in the search when its edge is short, as a
+  short edge is merged into a junction at most zooms.
+- Routes that the costs leave equal are ordered by their length before
+  their ids, so numbering the same routes another way does not change
+  what is drawn.
+
+### Fixed
+
+- Where a bundle forks and its routes take both branches, the drawing
+  order no longer falls to the route ids. Each lane's straight branch
+  crosses the turns of the lanes outside it, and nothing said which was
+  on top, so the same data drew a clean turn or a tangled one depending
+  on its ids. The branch that turns more is now drawn above the
+  straighter one it crosses, and no route's branch is drawn between the
+  lanes it crosses. The turning bundle stays whole, and the straighter
+  lanes end against it.
+- The search for the drawing order counts every place a route is drawn
+  between the lanes it crosses, and every lane end drawn over a route.
+  It counted each once per set of routes, however many nodes it happened
+  at.
+- A map with more than 16 routes to put in order is searched in parts.
+  The routes are split into sets that never meet. A set of more than 16
+  is put in order by moving one route at a time. One search held every
+  route, and gave up past 16.
+- Route ids that hold a comma can no longer make the drawing order go
+  stale after the lanes are ordered again.
+
+Most maps draw their routes in a different order than before. The lane
+geometry is unchanged.
+
 ## 1.10.0 - 2026-12-29
 
 ### Added

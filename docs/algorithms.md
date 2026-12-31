@@ -310,17 +310,69 @@ in the fragment shader. It adds:
   lane, the dashes take their pixels first and the dash color fills the
   rest, so the dash color does not show through the dashes.
 
-Each route is drawn in one pass, in one order for the whole map. Routes
-whose lanes end under other bundles are drawn first, so the bundles cover
-their ends. Where a route crosses a group of lanes that turn together, it
-must not be drawn between them, or it passes over one lane of the group
-and under the next. The drawing order is chosen so that every such route
-is above its whole group or below it, by an exact search over the routes
-involved, from the graph and its lane orders rather than from drawn
-geometry, so it is the same at every zoom. The search doubles with every
-route involved. If more than 16 routes are involved, the search is
-skipped, and they keep the order by lane ends alone. This is not from the
-cited papers either. It was worked out for this project.
+Each route is drawn in one pass, in one order for the whole map. That
+order decides what is seen wherever lanes meet, and three things can go
+wrong. Where a route crosses a group of lanes that turn together, it can
+be drawn between them, and then it passes over one lane of the group and
+under the next. A lane that ends at a junction can be drawn over a route
+that passes it, and its end shows as a cut in that route. And a fork can
+be drawn with the wrong branch on top, as described below. The drawing
+order is the one that costs least by these three counts. This is not from
+the cited papers either. It was worked out for this project.
+
+The order is worked out once, from the graph and its lane orders. It does
+not read the layout, so it is the same at every zoom, at every lane size,
+and in every viewport. An order chosen again at each zoom changes
+wherever two near-equal answers trade places, and then a whole route
+pops above another as the map zooms. The cost of one order for every zoom
+is that it can be worse at a single zoom than the best order for that
+zoom alone. Above all, the connectors of a merged junction can cross
+differently from the paths they stand for, and the order does not see
+that crossing.
+
+A bundle can fork with its routes on both branches, as where a course
+passes a junction twice: once straight on and once turning. Each lane's
+one branch then crosses the other branch of the lanes beside it, and no
+lane ends there to settle which is on top. A route's branch is not drawn
+between the lanes it crosses, and the branch that turns more is drawn
+above the straighter one it crosses. So the turning bundle stays whole
+and nested, and the straighter lanes end against it. How much a branch
+turns is read over the first 24 px of each leg at zoom 16, not from its
+first segment: a path often has a vertex a few meters from the junction.
+If the first segments and the legs past them disagree on which branch
+leaves on which side, no turn is preferred there.
+
+The search adds up what an order costs. A route drawn between the lanes
+it crosses costs the most, once for every place it happens. A lane end
+drawn over a route on another edge at its node costs far less, once for
+every such end and route. A fork crossing drawn with the straighter
+branch on top costs less than half a lane end.
+
+A lane end does not always count in full. An edge that is short on
+screen is merged into a junction, or is too small to read, and its lane
+ends with it. So a lane end counts by the share of the zooms from 9 to
+19 at which its edge is at least 12 px long. An edge that long at zoom 9
+counts in full, and one shorter than that at zoom 19 does not count. The
+edge's length is its length on the ground, so no lane size enters the
+order. A loop and a dead-end edge are never merged, and their lane ends
+count in full.
+
+Orders that cost the same are settled in turn by three things. The route
+with more lane ends under other routes is drawn first. Then the longer
+route is drawn first, so a long route lies under a short loop. The route
+id comes last. So numbering the same routes another way does not change
+what is drawn, unless it changes the lane order itself.
+
+Routes that never meet ask nothing of each other, so the routes are split
+into sets with no crossing, fork, or lane end between one set and
+another, and each set is searched on its own. The search weighs every
+order of a set of up to 16 routes, and it doubles with every route. A
+larger set is put in order in two steps. The routes that cross groups
+are put right first, by the same exact search. Then each route in turn
+moves to the place that lowers the cost most, until no move lowers it.
+On sets small enough to check, the two steps find the same order as the
+exact search. If more than 16 routes all cross groups of each other, the
+first step is left out for them, and some can stay woven.
 
 Dash patterns are computed per fragment from a per-vertex distance along
 the route, with the phase carried through junctions. Dots are geometry

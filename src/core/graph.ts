@@ -61,7 +61,7 @@ export interface GraphEdge {
     coords: Polyline;
     routes: string[];
     /** Per route: +1 a->b, -1 b->a, 0 both or unknown. */
-    direction: Map<string, number>;
+    direction: Map<string, 1 | -1 | 0>;
     /** Left-to-right lane order when traveling a->b. */
     order: string[];
     /** Sideways shift of the bundle, in lanes, positive = left of a->b; see `stabilizeLanes`. */
@@ -214,7 +214,7 @@ export function mercatorToLngLat(x: number, y: number): [number, number] {
 interface ElemEdge {
     u: string;
     v: string;
-    routes: Map<string, number>;
+    routes: Map<string, 1 | -1 | 0>;
     props: Record<string, unknown> | null;
     /** The coordinate order of the features on it: 1 from u to v, -1 against, 0 for both. */
     drawn: number;
@@ -486,7 +486,7 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
             coords.push(p[0], p[1]);
         }
         const id = edges.length;
-        const direction = new Map<string, number>();
+        const direction = new Map<string, 1 | -1 | 0>();
         // A route whose pieces were drawn in different directions along the edge has no one
         // direction on it: 0, whichever piece the walk met first.
         for (let i = 0; i < elemKeys.length; i++) {
@@ -494,7 +494,7 @@ export function buildLineGraph(features: GJFeature[], opts: LineGraphOptions = {
             // Elementary edges run from the lesser vertex key, not along the walk.
             const walkForward = e.u === coordsKeys[i];
             for (const [r, d] of e.routes) {
-                const along = d === 0 ? 0 : walkForward ? d : -d;
+                const along = (d === 0 ? 0 : walkForward ? d : -d) as 1 | -1 | 0;
                 const prev = direction.get(r);
                 direction.set(r, prev === undefined || prev === along ? along : 0);
             }

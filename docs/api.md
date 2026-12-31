@@ -158,7 +158,7 @@ The graph is mutated in place by design: `orderLanes` writes each edge's
 | `a`, `b` | `number` | The nodes at its ends. |
 | `coords` | `Polyline` | Its centerline in Mercator units, flat `[x, y, ...]`. |
 | `routes` | `string[]` | The routes traveling on it, each at most once. |
-| `direction` | `Map<string, number>` | Per route: `1` for a to b, `-1` for b to a, `0` where the route's features cross the edge in both directions. For a directed route, the direction it is ridden in, and `0` where it is ridden both ways. |
+| `direction` | `Map<string, 1 \| -1 \| 0>` | Per route: `1` for a to b, `-1` for b to a, `0` where the route's features cross the edge in both directions. For a directed route, the direction it is ridden in, and `0` where it is ridden both ways. |
 | `order` | `string[]` | The lane order, left to right traveling a to b. `orderLanes` fills it. |
 | `baseline` | `number?` | Sideways shift of the whole bundle, in lanes, positive to the left of a to b. `stabilizeLanes` fills it. A lane that runs alone holds this shift only next to a junction its route continues through, and follows the path elsewhere. |
 | `properties` | `Record<string, unknown>?` | The `uniformProperties` values along this edge. |

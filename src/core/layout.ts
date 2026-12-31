@@ -4,9 +4,9 @@
  * lane that ends where other routes pass through runs to the node instead (see `drawOrder`).
  */
 
-import type {GraphEdge, GraphNode, LaneAppearance, LineGraph} from './graph.js';
+import type {GraphEdge, LaneAppearance, LineGraph} from './graph.js';
 import {openFolds} from './folds.js';
-import {restack} from './stacking.js';
+import {stackingOrder} from './stacking.js';
 import {
     boundsIntersect,
     connectorCurve,
@@ -72,8 +72,9 @@ export interface Layout {
     readonly scale: number;
     readonly paths: LanePath[];
     /**
-     * Route ids in drawing order: routes whose lanes end under other bundles come first, and no
-     * route is drawn between the lanes of a group it crosses (see `stacking.ts`).
+     * Route ids in drawing order, bottom first: no route is drawn between the lanes of a group it
+     * crosses, and routes whose lanes end under other bundles come first (see `stacking.ts`). It
+     * is the same at every zoom.
      */
     readonly drawOrder: string[];
     /** Mercator bounds used for culling, if any. */
@@ -499,30 +500,8 @@ function zoomState(g: LineGraph, zoom: number, style: LaneSizes, smooth: boolean
         frontB[e.id] = Math.min(need[2 * e.id + 1], cap);
     }
 
-    // How often each route ends under another bundle; drives the draw order.
-    const endsUnder = new Map<string, number>();
-    // Whether another edge at the node carries a route other than r: the same test as before,
-    // without a closure per edge end.
-    const underOther = (node: GraphNode, edge: number, r: string): boolean => {
-        for (const p of node.ports) {
-            if (p.edge === edge) continue;
-            for (const o of g.edges[p.edge].routes) if (o !== r) return true;
-        }
-        return false;
-    };
-    for (const e of g.edges) {
-        if (short[e.id]) continue;
-        for (const r of e.routes) {
-            const ri = routeIndex.get(r)!;
-            for (let end = 0; end < 2; end++) {
-                const node = g.nodes[end === 0 ? e.a : e.b];
-                if (!continues[(2 * e.id + end) * routeCount + ri] && underOther(node, e.id, r)) {
-                    endsUnder.set(r, (endsUnder.get(r) ?? 0) + 1);
-                }
-            }
-        }
-    }
-    const drawOrder = restack(g, [...g.routes.keys()].sort((x, y) => (endsUnder.get(y) ?? 0) - (endsUnder.get(x) ?? 0) || (x < y ? -1 : x > y ? 1 : 0)));
+    // One order for the graph, the same at every zoom: see stacking.ts.
+    const drawOrder = stackingOrder(g);
 
     const st: ZoomState = {
         graph: g, zoom, scale, spacing, width, casing, smooth, openFolds, laneStyle, looks: new Map(),

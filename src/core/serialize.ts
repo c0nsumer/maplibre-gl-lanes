@@ -13,7 +13,7 @@ export interface GraphTransfer {
         routes: string[];
         order: string[];
         /** As pairs: a Map does not survive every host. */
-        direction: [string, number][];
+        direction: [string, 1 | -1 | 0][];
         baseline?: number;
     }[];
     routeIds: string[];
