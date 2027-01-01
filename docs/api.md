@@ -395,11 +395,15 @@ highlight's `dim`, is also blended once per pixel. It does not brighten
 where its own pieces overlap. Lanes of different routes still blend where
 they cross. A translucent look is drawn into an offscreen buffer of the
 layer's own, the size of the map's drawing buffer, and laid on the map
-once. The layer never writes the map's depth or stencil buffers. An opaque
-fill layer above the lane layer covers the lanes, whatever the look. The
-offscreen buffer is shared by the lane layers on one map and freed when
-the last of them is removed. With an opaque casing and `opacity` 1 the
-layer draws straight onto the map and allocates nothing.
+once. So is any look with a casing where a route has pieces in more than
+one tier, which is most networks with junctions: there the layer keeps a
+route's casing off the route's own fill (see `docs/algorithms.md`,
+rendering). The layer never writes the map's depth or stencil buffers. An
+opaque fill layer above the lane layer covers the lanes, whatever the
+look. The offscreen buffer is shared by the lane layers on one map and
+freed when the last of them is removed. With `opacity` 1 and no casing,
+or an opaque casing on routes that are each in one tier, the layer draws
+straight onto the map and allocates nothing.
 
 `zoomEpsilon` bounds how stale the geometry may get between rebuilds.
 Between them the mesh stays pixel-exact for lane spacing and widths; only
@@ -843,12 +847,18 @@ single cache.
 | `mergedEdges` | Edges too short for their junctions at this zoom. |
 | `stats` | Counts and the time the layout took. |
 
-`drawOrder` puts routes whose lanes end under other bundles first, so the
-through-bundles cover their ends. A route that crosses a group of lanes
-turning together is placed above the whole group or below it, never between
-two of its lanes. The order is the same at every zoom. Every path of one
-route is drawn in one pass, so a route never shows seams between its own
-pieces.
+`drawOrder` is the order of the routes within a tier, and it decides
+between two routes wherever a junction prefers neither. It puts routes
+whose lanes end under other bundles first. A route that crosses a group of
+lanes turning together is placed above the whole group or below it, never
+between two of its lanes. The order is the same at every zoom.
+
+What is drawn over what at a junction is not `drawOrder` alone. The paths
+are drawn in tiers, from tier 0 up, and each route of a tier in one pass.
+A route that passes through a junction is in a tier above the lanes that
+end there and above the routes it crosses over, so at one junction a route
+can be over another and at the next under it. See `tier` and `liftStart`
+of `LanePath`, and "Rendering" in [algorithms.md](algorithms.md).
 
 An edge in `mergedEdges` has no lane paths. The routes on it cross the
 merged junction on one connector, from the edge before to the edge after.
@@ -873,6 +883,9 @@ left out.
 | `edge` | The graph edge. For a connector, the edge on its side of the node. |
 | `node` | Connectors only: the node where the whole connector leaves its first edge. Every piece of one connector has the same `node`. |
 | `between` | Connectors only: the drawn edges the whole connector joins, arrived on and left on. Every piece of one connector has the same `between`. |
+| `tier` | The tier the path is drawn in. Absent means 0. A connector is in its route's tier at its junction. A lane is in tier 0 unless it is too short to change tier along its length. |
+| `liftStart`, `liftEnd` | Lanes only: `[tier, length]` of the stretch at the lane's start and at its end that is drawn in a higher tier, with the route's connectors at that junction. `length` is in pixels along the lane. Absent where the lane stays in its own tier. A lane with open gaps between its dashes, or a dotted lane, is drawn whole in its own tier whatever these say. |
+| `trimStart`, `trimEnd` | Lanes only: `[a, b]`, how far in pixels the stretch stands in from each edge of the lane where the stretch begins. `a` is the side of `(uy, -ux)` for a lane that runs along `(ux, uy)`, and `b` is the other side. The stretch is at its full width at the junction. Absent where it is not narrowed. A stretch is narrowed only beside a lane with a casing along its whole length: not beside a dotted lane, a lane with open gaps between its dashes, or a route with `casing: false`. |
 
 `coords - anchors` is a pixel-space vector that stays the same at other
 zooms. That is what lets a mesh built at one zoom render correctly at

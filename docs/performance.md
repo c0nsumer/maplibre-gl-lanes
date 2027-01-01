@@ -6,11 +6,12 @@ during a pan, and what any of that asks of the render thread. Phone figures
 are included, because a layer that draws on every frame is judged on a
 phone.
 
-The desktop figures were taken in Node.js 22 on a Linux machine, against
-the fixtures in `test/fixtures`. They use the demo's lane widths: a 2 px
+The desktop figures were taken in Node.js 22 on Linux, on an Intel Core
+i5-9500T (an HP ProDesk 600 G5 Mini), against the fixtures in
+`test/fixtures`. They use the demo's lane widths: a 2 px
 fill at z10, growing to 7 px at z18, with spacing one pixel wider. Device
 figures name their hardware where they appear. Every figure comes from
-the code as it stands, except the phone figures in "The draw", which were
+the code as it stands, except the phone table in "The draw", which was
 taken at 1.0.0. The draw has changed since, as that section says. "Reproducing", at the
 end, says how to take them again on your own data and your own device.
 
@@ -30,15 +31,15 @@ one route and are the only ones the lane ordering has to decide.
 
 | Step | RAMBA | MFO | example |
 |---|---|---|---|
-| Build the line graph | 42 ms | 31 ms | 9 ms |
-| Order the lanes (median of 5 seeds) | 83 ms | 14 ms | 5 ms |
+| Build the line graph | 53 ms | 35 ms | 9 ms |
+| Order the lanes (median of 5 seeds) | 136 ms | 23 ms | 7 ms |
 | Stable-lane baselines | 1 ms | under 1 ms | under 1 ms |
-| Seeded re-order after hiding the busiest route | 88 ms | 11 ms | 3 ms |
+| Seeded re-order after hiding the busiest route | 136 ms | 17 ms | 5 ms |
 
 The ordering runs in a Web Worker by default, so the map stays
 interactive while it runs, and the lanes appear when it finishes. Its
-cost scales with the number of shared edges, at under a millisecond per
-shared edge on this machine, because single-route edges take no decision
+cost scales with the number of shared edges, at about a millisecond per
+shared edge on this machine (RAMBA has 126), because single-route edges take no decision
 and the shared edges are solved as independent groups. The default
 budget is 400 annealing moves per shared edge in the first pass, and
 never fewer than 10000. The second pass, which removes lanes that swap
@@ -91,34 +92,42 @@ RAMBA:
 
 | Zoom | Full layout | Path vertices | Merged edges | Mesh build | Mesh vertices | Mesh size | Culled layout, phone view |
 |---|---|---|---|---|---|---|---|
-| 12 | 24 ms | 7562 | 197 | 5 ms | 37081 | 1.8 MB | 25 ms, 295 of 492 edges |
-| 14 | 24 ms | 16395 | 71 | 8 ms | 64082 | 3.1 MB | 19 ms, 310 of 492 edges |
-| 16 | 33 ms | 32222 | 9 | 12 ms | 101216 | 4.9 MB | 6 ms, 49 of 492 edges |
-| 18 | 34 ms | 55865 | 1 | 19 ms | 149115 | 7.3 MB | 2 ms, 12 of 492 edges |
+| 12 | 30 ms | 7562 | 197 | 13 ms | 36607 | 1.9 MB | 31 ms, 295 of 492 edges |
+| 14 | 34 ms | 16395 | 71 | 16 ms | 64892 | 3.4 MB | 28 ms, 310 of 492 edges |
+| 16 | 46 ms | 32222 | 9 | 21 ms | 103512 | 5.4 MB | 8 ms, 49 of 492 edges |
+| 18 | 50 ms | 55865 | 1 | 30 ms | 151797 | 8.0 MB | 3 ms, 12 of 492 edges |
 
 MFO:
 
 | Zoom | Full layout | Path vertices | Merged edges | Mesh build | Mesh vertices | Mesh size | Culled layout, phone view |
 |---|---|---|---|---|---|---|---|
-| 12 | 8 ms | 5333 | 7 | 2 ms | 16473 | 0.8 MB | 8 ms, 36 of 43 edges |
-| 14 | 15 ms | 12619 | 1 | 4 ms | 31520 | 1.5 MB | 1 ms, 4 of 43 edges |
-| 16 | 22 ms | 27115 | 1 | 7 ms | 60044 | 3.0 MB | 1 ms, 4 of 43 edges |
-| 18 | 35 ms | 54531 | 0 | 15 ms | 114980 | 5.7 MB | under 1 ms, 0 of 43 edges |
+| 12 | 12 ms | 5333 | 7 | 3 ms | 16481 | 0.9 MB | 12 ms, 36 of 43 edges |
+| 14 | 23 ms | 12619 | 1 | 6 ms | 31712 | 1.7 MB | 2 ms, 4 of 43 edges |
+| 16 | 33 ms | 27115 | 1 | 12 ms | 60244 | 3.2 MB | 2 ms, 4 of 43 edges |
+| 18 | 53 ms | 54531 | 0 | 20 ms | 115180 | 6.1 MB | 1 ms, 0 of 43 edges |
 
 MFO is a small network of dense lines, so at z12 the phone view holds
 almost all of it and the culled build is the full one. The example
-fixture lays out in 3 to 7 ms at every zoom.
+fixture lays out in 5 to 9 ms at every zoom.
 
 The full layout includes opening the fold backs of bundled edges (see
 `docs/algorithms.md`, layout). With `openFolds` off, RAMBA's full layout
-is up to 4 ms faster at each of these zooms. MFO's is up to 4 ms faster,
-and 10 ms faster at z18, where its lines are longest in pixels. The culled
+is 2 to 6 ms faster at each of these zooms. MFO's is up to 5 ms faster,
+and 16 ms faster at z18, where its lines are longest in pixels. The culled
 phone view does not change.
 
 The first layout of a graph also works out the drawing order (see
 `docs/algorithms.md`). That is done once and kept for every later layout
-of the graph: 20 ms for RAMBA, 2 ms for the example fixture and 1 ms for
-MFO. `scripts/bench-layout.ts` prints it apart from the table.
+of the graph: 20 ms for RAMBA, and 1 ms each for MFO and the example
+fixture. `scripts/bench-layout.ts` prints it apart from the table. What
+each junction asks of the routes at it, for its tiers, is read once as
+well: 3 ms for RAMBA and under 1 ms for the other two.
+
+The mesh holds a little more than one ribbon per path. A lane that
+changes tier next to a junction is built in two or three parts (see
+`docs/algorithms.md`, rendering), and every vertex carries one more
+number for the parts that are narrowed. That is about a tenth of the
+mesh's size.
 
 "Merged edges" are the edges too short for their junctions at that zoom,
 which are drawn as part of the junction (see `docs/algorithms.md`,
@@ -140,14 +149,14 @@ build per rebuild, in Node.js on the desktop machine:
 
 | Pan | Rebuilds | Total, no cache | Total, cached | Median, no cache | Median, cached |
 |---|---|---|---|---|---|
-| At z15 | 92 | 754 ms | 149 ms | 6.9 ms | 0.7 ms |
-| At z16 | 360 | 1018 ms | 130 ms | 2.5 ms | 0.1 ms |
-| Zooming from z15 to z16 while panning | 143 | 555 ms | 591 ms | 3.1 ms | 3.2 ms |
+| At z15 | 92 | 1099 ms | 265 ms | 9.4 ms | 1.4 ms |
+| At z16 | 360 | 1568 ms | 215 ms | 3.7 ms | 0.2 ms |
+| Zooming from z15 to z16 while panning | 143 | 875 ms | 909 ms | 4.6 ms | 4.9 ms |
 
 "No cache" rebuilds everything on every pan, which is what the layer did
 before it kept its per-zoom work (`--no-cache` on the benchmark). At z15
-the cache takes the worst rebuild of the pan from 22 ms to 12 ms, and the
-90th percentile from 16 ms to 4 ms.
+the cache takes the worst rebuild of the pan from 35 ms to 18 ms, and the
+90th percentile from 24 ms to 8 ms.
 
 The third row moves the zoom as it pans, so almost every rebuild starts
 a new zoom and the cache has nothing to give it. A caller that lays out
@@ -164,13 +173,13 @@ A dashed route adds to the first build at a zoom. Its dash phase is read
 off every piece of the route, in view or not, so that the phase does not
 move with the viewport, and that builds every piece of the route. With
 all 14 RAMBA routes dashed (`--dashed 14` on the benchmark), the median
-rebuild of the third row goes from 3.6 ms to 14.3 ms and the 90th
-percentile from 8.2 ms to 23.4 ms. With the first 4 of the 14 dashed, the
-median is 7.6 ms. The phase is kept with the zoom, so it adds nothing to
+rebuild of the third row goes from 4.9 ms to 22.0 ms and the 90th
+percentile from 12.8 ms to 38.6 ms. With the first 4 of the 14 dashed, the
+median is 12.3 ms. The phase is kept with the zoom, so it adds nothing to
 the pan rows. A dashed route with no `dashColor` does add to them: its
 mesh also holds where each piece ends, so that a dash can end in its own
-shape. With all 14 dashed, the median cached rebuild of both pan rows is
-about three times the undashed one.
+shape. With all 14 dashed, the median cached rebuild of the pan rows is
+about twice the undashed one at z15 and three times it at z16.
 
 ## Off the render thread
 
@@ -199,31 +208,76 @@ spacing and width at the current zoom, since it is anchored (see
 Packing an answer costs the worker about a quarter of a cached rebuild,
 which is a fraction of a millisecond. The same pan run through the
 worker's message handler, which adds packing the paths and copying the
-buffers out, takes about a quarter longer at z15 and at z16 than the
-cached rows of the table above (`--worker` on the benchmark).
+buffers out, takes about a fifth longer at z15 and a third longer at z16
+than the cached rows of the table above (`--worker` on the benchmark).
 
 ## The draw
 
 The render thread's own share of a frame is the draw: uniforms and one draw
-call per pass. On RAMBA, in a 390 by 844 view at z15.5, that is 28 draw
-calls and about 0.05 ms of JavaScript a frame.
+call per pass. The map is drawn in tiers (see `docs/algorithms.md`,
+rendering), and a route is drawn once for each tier it has pieces in. On
+RAMBA, in a 390 by 844 view at z15.5 around the middle of the network,
+that is 55 draw calls and about 0.1 ms of JavaScript a frame. With the
+whole network in view it is 87 draw calls.
+
+Where a route has pieces in more than one tier, as most of RAMBA's do,
+the lanes are drawn into an offscreen color, depth and stencil buffer the
+size of the drawing buffer, 8 bytes per device pixel. It is cleared first
+and laid on the map once with a full-screen draw, which is one of the
+draw calls above. The stencil names the route of each pixel, so a route's
+casing stays off its own fill (see `docs/algorithms.md`, rendering). With
+every route in one tier, an opaque casing on an opaque layer takes none
+of this: it draws straight onto the map and allocates nothing.
 
 A translucent casing costs more. The casing is then blended once per
-pixel (see `docs/algorithms.md`, rendering). The lanes are drawn into an
-offscreen color and depth buffer the size of the drawing buffer, 8 bytes
-per device pixel, which is cleared first and laid on the map once with a
-full-screen draw. In it, each casing is drawn twice and a colorless draw
-follows each fill. The same view takes 47 draw calls and one clear. The
-JavaScript time does not change. `opacity` below 1 and a highlight's
-`dim` cost the same. An opaque casing on an opaque layer takes none of
-this: it draws straight onto the map and allocates nothing. In headless
-Chromium on the desktop machine, with the software renderer, RAMBA at z12
-in a 600 by 400 view takes 18 ms per render call with the translucent
-casing and 23 ms at `opacity` 0.6, measured with `gl.finish`; the opaque
-look takes under a millisecond.
+pixel (see `docs/algorithms.md`, rendering), in the same offscreen
+buffer. Each casing is drawn twice and a colorless draw follows each
+fill. The same view takes 109 draw calls and one clear, and 173 with the
+whole network in view. The JavaScript time is under 0.2 ms a frame.
+`opacity` below 1 and a highlight's `dim` draw each fill twice as well,
+and a third time, without color, where a later tier of the route has to
+find it: 153 draw calls in that view and 245 with the whole network. In
+headless Chromium on the desktop machine, with the software renderer,
+RAMBA at z12 in a 600 by 400 view takes 13 ms per render call with an
+opaque casing, 23 ms with the translucent casing and 32 ms at `opacity`
+0.6. Each reading waits for the renderer to finish, with a one-pixel read
+before and after the call.
 
-On a phone the extra passes cost a few milliseconds of GPU time and no
-frames. The figures below were taken when the marks lived in the map's
+The draw calls are what the tiers cost a frame. Version 1.11.0 drew each
+route once for the whole map, and took 28, 57 and 71 draw calls for the
+whole network where the tiers take 87, 173 and 245. The software
+renderer took 11, 21 and 26 ms in that version. The tiers' extra calls
+are under 1 ms of the difference. The rest is the offscreen buffer under
+an opaque casing, the stencil, and the third draw of a translucent fill.
+On a phone a draw call costs the driver a little. The figures below are from a page that draws one view 180 times
+and makes the GPU finish before each reading, on the RAMBA map of
+trailmaps.app with a casing of `rgba(0, 0, 0, 0.5)`. The phones are a
+Pixel 11 Pro in Chrome 159 (a PowerVR GPU, through ANGLE on Vulkan) and
+an iPhone 16 in Safari 27 (Apple GPU). The page ran 1.11.0 and the tiers
+in turn, three times each, and each figure is the median of the three.
+
+| What | Pixel 11 Pro | iPhone 16 |
+|---|---|---|
+| z14 with the whole network in view, draw calls, 1.11.0 and tiers | 44 and 136 | 44 and 136 |
+| z14, the layer's draw, 1.11.0 and tiers | 6.2 and 7.1 ms | 3.5 and 5.3 ms |
+| z16, draw calls | 32 and 70 | 27 and 56 |
+| z16, the layer's draw | 5.8 and 5.6 ms | 2.6 and 3.6 ms |
+| z18, draw calls | 22 and 46 | 22 and 46 |
+| z18, the layer's draw | 5.4 and 5.2 ms | 2.2 and 2.8 ms |
+| Frame interval through a scripted pan and zoom, median and p95, tiers | 16.7 and 17.9 ms | 17 and 17 ms |
+| Frames over 25 ms, of about 500 in each run, tiers | none | 0, 1 and 0 |
+| The same, 1.11.0 | none | 1, 3 and 2 |
+
+So the tiers cost the iPhone about 2 ms a frame where the whole network is
+in view, some 20 microseconds a draw call, and the Pixel about 1 ms there.
+Closer in, the iPhone pays under 1 ms and the Pixel nothing that can be
+told from the spread between runs. Both held their refresh interval.
+Safari coarsens its timer to 1 ms, so the iPhone's figures are averages
+over 60 draws and good to a few tenths of a millisecond.
+
+On a phone the passes of a translucent casing cost a few milliseconds of
+GPU time and no frames. The figures below were taken at 1.0.0, in one
+tier, when the marks lived in the map's
 depth buffer and a colorless draw of the whole mesh stood in for the
 clear and the full-screen draw; the same probe measures the offscreen
 buffer. `scripts/draw-probe.js` draws one view with the casing made opaque

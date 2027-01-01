@@ -29,10 +29,12 @@ in vec2 a_delta;
 in vec2 a_extrude;
 in vec2 a_normal;
 in float a_along;
+in float a_trim;
 in vec2 a_along_old;
 in vec4 a_color;
 uniform float u_units_per_px;
 uniform float u_outset;
+uniform float u_trim;
 out vec2 v_normal;
 out vec4 v_color;
 out float v_along;
@@ -42,7 +44,7 @@ void main() {
     v_along = a_along;
     v_along_old = a_along_old;
     float thickness = projectLineThickness(a_anchor.y);
-    vec2 p = a_anchor + (a_delta + a_extrude * u_outset) * (u_units_per_px * thickness);
+    vec2 p = a_anchor + (a_delta + a_extrude * (u_outset - a_trim * u_trim)) * (u_units_per_px * thickness);
     gl_Position = projectTile(p);
     v_depth = gl_Position.z / gl_Position.w;
     v_normal = a_normal;
@@ -248,7 +250,9 @@ void main() {
             if (alpha < 1.0) discard;
         } else if (u_cover < 2.5) {
             if (alpha <= 0.0 || alpha >= 1.0) discard;
-        } else if (alpha < 0.5) discard;
+        } else if (u_cover < 3.5) {
+            if (alpha < 0.5) discard;
+        } else if (alpha <= 0.0) discard;
     }
     vec4 c = u_override.a < 0.0 ? v_color : u_override;
     fragColor = vec4(c.rgb, 1.0) * (c.a * alpha * u_opacity);
@@ -269,7 +273,7 @@ const DEPTH_GAP = 1 / (1 << 16);
  * look is drawn into an offscreen buffer and laid on the map once (see
  * `Offscreen`). Clearing a mark writes a farther value over a nearer one,
  * which in MapLibre's depth buffer would lift an opaque fill above off the
- * lanes under it. Never the stencil buffer: MapLibre reuses its tile
+ * lanes under it. Never MapLibre's stencil buffer either: it reuses its tile
  * clipping masks there across layers. Only full coverage sets the mark;
  * marking soft edges leaves pale threads.
  */
@@ -284,9 +288,40 @@ const DEPTH_MARK = 3 / 8;
  */
 const DEPTH_FILL = 2 / 8;
 const DEPTH_FILL_OVER = 1 / 8;
+/**
+ * A route is drawn once for each tier it has pieces in, and where a piece of an upper tier lies
+ * over one of a lower tier, its casing would land on the route's own fill: a dark tick inside
+ * the lane, which no drawing of the route in one go ever made. So each pixel names the route
+ * whose fill is the last thing drawn on it, and a casing leaves the pixels that name its own
+ * route alone. A translucent fill leaves alone the ones its route has already filled whole, or
+ * the two pieces would blend twice.
+ *
+ * The name is a stencil value in the layer's own offscreen buffer, never in MapLibre's stencil
+ * buffer (see `DEPTH_CLEAR`): a depth value cannot hold it beside the marks, since one depth test
+ * cannot both ask "is a casing showing" and "whose fill is this". The low bits are the route's
+ * id, 0 for a route drawn in one tier only, which has nothing of its own to meet, and wherever
+ * a casing was drawn last. `OWN_SOFT` is set where the fill covers the pixel in part, or was
+ * not asked: only a fill that covers its pixel whole keeps a later one off it, as only full
+ * coverage sets a mark.
+ *
+ * `OWN_HOLD` is set only while a run draws its bright casings. 1.11.0 drew a route in one go,
+ * dimmed casings first, so a bright casing never reached into a dimmed piece of its route: the
+ * mark was taken there (see `drawRoute`). With the dimmed piece in a later tier nothing holds
+ * it, and the dimmed fill is then laid over a casing at full strength, a dark line across the
+ * lane. So the run takes the mark first wherever those later casings will set it, and gives it
+ * back after its bright casings; the bit says which pixels to give back, since a mark that was
+ * there before belongs to a casing that shows.
+ */
+const OWN_SOFT = 0x80;
+const OWN_HOLD = 0x40;
+const OWN_ID = 0x3f;
+/** What a run of a route has to mind: the route's pieces in a tier below it, and in a tier above it. */
+const OWN_BELOW = 1;
+const OWN_ABOVE = 2;
 
 /**
- * The offscreen color and depth a translucent look is drawn into, at the size of the drawing
+ * The offscreen color, depth and stencil a translucent look is drawn into, and any look whose
+ * routes have pieces in more than one tier (see `OWN_SOFT`), at the size of the drawing
  * buffer, and the program that lays it on the map: one triangle over the viewport, tested at
  * the layer's depth against MapLibre's depth buffer, so an opaque layer above still covers the
  * lanes, and MapLibre's depth is never written. Shared by the lane layers on one context, which
@@ -311,6 +346,8 @@ interface OffscreenShare {
     onLost: () => void;
     /** Null once it failed to build, so it is not tried every frame. */
     composite: Composite | null | undefined;
+    /** The size no complete target could be made at, so that is not tried every frame either. */
+    refused: [number, number] | null;
 }
 const offscreens = new WeakMap<WebGL2RenderingContext, OffscreenShare>();
 
@@ -333,6 +370,8 @@ const COVER_ALL = 0;
 const COVER_FULL = 1;
 const COVER_PARTIAL = 2;
 const COVER_HALF = 3;
+/** Every fragment the shape reaches: for a draw that also names its pixels (see `OWN_SOFT`). */
+const COVER_ANY = 4;
 
 export interface LaneLayerOptions {
     id: string;
@@ -619,6 +658,8 @@ export class LaneLayer implements CustomLayerInterface {
     private highlightStyle: ResolvedHighlight | null = null;
     /** Each group's bright split, kept until the mesh or the highlight changes. */
     private brightSplit: {mesh: Mesh; style: ResolvedHighlight; groups: (RunSplit | null)[]} | null = null;
+    /** The ids of the routes drawn in more than one tier, kept until the mesh changes (see `OWN_SOFT`). */
+    private ownIds: {mesh: Mesh; graph: LineGraph; ids: Map<string, number>; cased: boolean} | null = null;
     private timings = {layoutMs: 0, meshMs: 0, renderThreadMs: 0, fadeMs: 0, fadeReadMs: 0};
     /** What starting the newest mesh's fade cost this thread, and what reading the phase cost, ms. */
     private fadeMs = 0;
@@ -1105,9 +1146,10 @@ export class LaneLayer implements CustomLayerInterface {
         const share = offscreens.get(gl);
         if (share) share.users++;
         else {
-            const made: OffscreenShare = {users: 1, target: null, composite: undefined, onLost: () => {
+            const made: OffscreenShare = {users: 1, target: null, composite: undefined, refused: null, onLost: () => {
                 made.target = null;
                 made.composite = undefined;
+                made.refused = null;
             }};
             offscreens.set(gl, made);
             (gl.canvas as HTMLCanvasElement).addEventListener?.('webglcontextlost', made.onLost);
@@ -1208,7 +1250,7 @@ export class LaneLayer implements CustomLayerInterface {
             throw new Error(`program link failed: ${log}`);
         }
         const uniforms: Record<string, WebGLUniformLocation | null> = {};
-        for (const u of ['u_units_per_px', 'u_outset', 'u_blur', 'u_override', 'u_opacity', 'u_dash', 'u_cap', 'u_dash_grow', 'u_along_scale', 'u_cover',
+        for (const u of ['u_units_per_px', 'u_outset', 'u_trim', 'u_blur', 'u_override', 'u_opacity', 'u_dash', 'u_cap', 'u_dash_grow', 'u_along_scale', 'u_cover',
             'u_dash_old', 'u_along_scale_old', 'u_fade',
             'u_projection_matrix', 'u_projection_tile_mercator_coords', 'u_projection_clipping_plane', 'u_projection_transition', 'u_projection_fallback_matrix']) {
             uniforms[u] = gl.getUniformLocation(program, u);
@@ -1217,7 +1259,7 @@ export class LaneLayer implements CustomLayerInterface {
         gl.bindVertexArray(vao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
         const stride = FLOATS_PER_VERTEX * 4;
-        const attribs: [string, number, number][] = [['a_anchor', 0, 2], ['a_delta', 8, 2], ['a_extrude', 16, 2], ['a_normal', 24, 2], ['a_along', 32, 1]];
+        const attribs: [string, number, number][] = [['a_anchor', 0, 2], ['a_delta', 8, 2], ['a_extrude', 16, 2], ['a_normal', 24, 2], ['a_along', 32, 1], ['a_trim', 36, 1]];
         for (const [name, offset, size] of attribs) {
             const loc = gl.getAttribLocation(program, name);
             if (loc < 0) continue;
@@ -1536,6 +1578,9 @@ export class LaneLayer implements CustomLayerInterface {
         shader.set1('u_units_per_px', unitsPerPx);
         shader.set1('u_along_scale', alongScale);
         shader.set1('u_blur', 1 / dpr);
+        // A stretch stands in for a neighbor's casing to lie over its edge: with no casing drawn
+        // it keeps its width.
+        shader.set1('u_trim', this.casing ? 1 : 0);
         shader.set1('u_opacity', this.opacity);
         shader.set1('u_cover', COVER_ALL);
         // A fade belongs to the mesh it was read for, and ends on its own clock.
@@ -1568,31 +1613,31 @@ export class LaneLayer implements CustomLayerInterface {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
         const aa = 0.5 / dpr;
-        // A route is a run of adjacent groups, one per look, drawn together
-        // so its own pieces never show seams. Highlighted routes go last.
+        // A run is one route's adjacent groups of one tier, drawn together: all their casings,
+        // then all their fills, so pieces that lie side by side never show a seam. A highlighted
+        // route is lifted out of the tiers and goes last, all its pieces as one run.
         shader.set2('u_dash', 0, 0);
         shader.set1('u_cap', 0);
         shader.set1('u_dash_grow', 0);
-        const runs: number[][] = [];
-        for (let gi = 0; gi < mesh.groupRoutes.length; ) {
-            const route = mesh.groupRoutes[gi];
-            const run: number[] = [];
-            while (gi < mesh.groupRoutes.length && mesh.groupRoutes[gi] === route) {
-                if (mesh.groups[gi][1]) run.push(gi);
-                gi++;
-            }
-            if (run.length) runs.push(run);
-        }
         const hl = this.highlightStyle;
         const liftedRuns: number[][] = [];
         const lifted = new Set<number>();
         if (hl) {
             for (const route of this.highlight) {
-                const run = runs.find((r) => mesh.groupRoutes[r[0]] === route);
-                if (!run) continue;
+                const run: number[] = [];
+                for (let gi = 0; gi < mesh.groupRoutes.length; gi++) if (mesh.groupRoutes[gi] === route && mesh.groups[gi][1]) run.push(gi);
+                if (!run.length) continue;
                 liftedRuns.push(run);
                 for (const gi of run) lifted.add(gi);
             }
+        }
+        const runs: number[][] = [];
+        for (let gi = 0, tier = -1, route = ''; gi < mesh.groupRoutes.length; gi++) {
+            if (!mesh.groups[gi][1] || lifted.has(gi)) continue;
+            if (mesh.groupTiers[gi] !== tier || mesh.groupRoutes[gi] !== route) runs.push([]);
+            tier = mesh.groupTiers[gi];
+            route = mesh.groupRoutes[gi];
+            runs[runs.length - 1].push(gi);
         }
         // The dim follows the highlight, not the lifted route's presence in this build.
         const dimmed = !!hl && hl.dim < 1;
@@ -1600,9 +1645,17 @@ export class LaneLayer implements CustomLayerInterface {
         // Only a casing that lets the map through needs blending once.
         let once = !!this.casing && (this.casing[3] < 1 || translucent);
         let marks = once || translucent;
-        // The marks need a depth buffer of the layer's own; without one the look blends as it comes.
-        const offscreen = marks ? acquireOffscreen(gl) : null;
-        if (!offscreen) once = marks = false;
+        // A route in more than one tier must know its own fill under a casing, and under a fill
+        // that would blend with it (see `OWN_SOFT`).
+        const tiered = this.casing || translucent ? this.tieredRoutes(mesh) : null;
+        let ids = tiered && tiered.ids.size && (translucent || tiered.cased) ? tiered.ids : null;
+        // The marks and the ids need a buffer of the layer's own; without one the look blends as
+        // it comes.
+        const offscreen = marks || ids ? acquireOffscreen(gl) : null;
+        if (!offscreen) {
+            once = marks = false;
+            ids = null;
+        }
         let mapFramebuffer: WebGLFramebuffer | null = null;
         if (offscreen) {
             mapFramebuffer = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
@@ -1612,18 +1665,45 @@ export class LaneLayer implements CustomLayerInterface {
             gl.clearColor(0, 0, 0, 0);
             gl.clearDepth(1);
             gl.depthMask(true);
-            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            if (ids) {
+                // Only ever with the layer's own buffer bound. MapLibre sets its own stencil
+                // state again after a custom layer, and the test is off again before its
+                // framebuffer comes back.
+                gl.clearStencil(0);
+                gl.stencilMask(0xff);
+                gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+                gl.enable(gl.STENCIL_TEST);
+                gl.stencilFunc(gl.ALWAYS, 0, 0xff);
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+            } else {
+                gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            }
             gl.depthMask(false);
         }
         const split = dimmed && hl!.bright.size > 0 ? this.splitFor(mesh, hl!) : null;
         const restOpacity = dimmed ? this.opacity * hl!.dim : this.opacity;
         const opacities = split ? {dimmed: restOpacity, bright: this.opacity, split} : null;
         if (dimmed) shader.set1('u_opacity', restOpacity);
-        for (const run of runs) {
-            if (!lifted.has(run[0])) this.drawRoute(gl, shader, run, style, dashStyle, aa, once, marks, restOpacity, opacities);
+        // A route's first run has nothing of its own under it, and its last nothing over it.
+        const lastRun = new Map<string, number>();
+        if (ids) for (let i = 0; i < runs.length; i++) lastRun.set(mesh.groupRoutes[runs[i][0]], i);
+        const begun = new Set<string>();
+        for (let i = 0; i < runs.length; i++) {
+            const route = mesh.groupRoutes[runs[i][0]];
+            const own = ids ? ids.get(route) ?? 0 : -1;
+            const tiers = own > 0 ? (begun.has(route) ? OWN_BELOW : 0) | (lastRun.get(route) !== i ? OWN_ABOVE : 0) : 0;
+            begun.add(route);
+            // Only a run with bright pieces asks what its route draws over it (see `OWN_HOLD`).
+            const above: number[] = [];
+            if (split && tiers & OWN_ABOVE && runs[i].some((gi) => split[gi])) {
+                for (let j = i + 1; j < runs.length; j++) if (mesh.groupRoutes[runs[j][0]] === route) above.push(...runs[j]);
+            }
+            this.drawRoute(gl, shader, runs[i], style, dashStyle, aa, once, marks, own, tiers, restOpacity, opacities, above);
         }
         if (hl && liftedRuns.length) {
             shader.set1('u_opacity', this.opacity);
+            // A lifted route lies over every lane beside it, so its stretches keep their width.
+            shader.set1('u_trim', 0);
             const outlineEdge = style.width / 2 + style.casingWidth + widthAt(hl.outlineWidth, zoom);
             // Every halo, then every outline, then the lanes, or one route's
             // halo would wash over the next lifted lane. Both clear the mark,
@@ -1661,11 +1741,13 @@ export class LaneLayer implements CustomLayerInterface {
                 shader.set4v('u_override', hl.outline);
                 lift();
             }
-            for (const run of liftedRuns) this.drawRoute(gl, shader, run, style, dashStyle, aa, once, marks, this.opacity);
+            // A lifted route is drawn in one go, whatever tiers its pieces are in.
+            for (const run of liftedRuns) this.drawRoute(gl, shader, run, style, dashStyle, aa, once, marks, ids ? 0 : -1, 0, this.opacity);
         }
         if (offscreen) {
+            if (ids) gl.disable(gl.STENCIL_TEST);
             // The marks are cleared next frame anyway: a tiled GPU need not write them out.
-            gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+            gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_STENCIL_ATTACHMENT]);
             // Laid on the map once, at the layer's depth, under whatever MapLibre drew nearer.
             gl.bindFramebuffer(gl.FRAMEBUFFER, mapFramebuffer);
             gl.useProgram(offscreen.composite.program);
@@ -1753,6 +1835,18 @@ export class LaneLayer implements CustomLayerInterface {
         gl.depthRange(d, d);
     }
 
+    /** The id of every route with pieces in more than one tier, worked out once per mesh. */
+    private tieredRoutes(mesh: Mesh): {ids: Map<string, number>; cased: boolean} {
+        const graph = this.builtWith?.graph ?? this.graph;
+        const cached = this.ownIds;
+        if (cached && cached.mesh === mesh && cached.graph === graph) return cached;
+        const ids = tieredRouteIds(mesh, graph);
+        let cased = false;
+        for (const route of ids.keys()) cased ||= graph.routes.get(route)?.casing !== false;
+        this.ownIds = {mesh, graph, ids, cased};
+        return this.ownIds;
+    }
+
     /** The bright split of every group, worked out once per mesh and highlight. */
     private splitFor(mesh: Mesh, hl: ResolvedHighlight): (RunSplit | null)[] {
         const cached = this.brightSplit;
@@ -1786,11 +1880,31 @@ export class LaneLayer implements CustomLayerInterface {
      * connector meeting a lane of another look counts as one too. The groups
      * go last first, since the first full fragment keeps its pixel, so the
      * one on top stays the one on top.
+     *
+     * `own` is the route's id where its pieces are in more than one tier, 0
+     * where they are not, and negative when no pixel is named this frame (see
+     * `OWN_SOFT`). `tiers` says whether the route has runs before this one
+     * (`OWN_BELOW`), whose fill this one's casing and fill must find, and
+     * after it (`OWN_ABOVE`), which must find this one's. A bright fill
+     * neither asks for its route's name nor leaves the whole one: it goes
+     * over the dimmed caps of its own run, which the name cannot tell from a
+     * lower tier's. So where the layer is translucent as well, two bright
+     * pieces of one route in two tiers still blend twice where they overlap.
+     *
+     * `above` is the route's groups in later runs, given to a run with
+     * bright pieces: their dimmed casings hold the mark against this run's
+     * bright ones, as this run's own dimmed casings do (see `OWN_HOLD`).
      */
     private drawRoute(gl: WebGL2RenderingContext, shader: ShaderState, run: number[], style: {width: number; casingWidth: number}, dashStyle: {width: number}, aa: number, once: boolean,
-        marks: boolean, opacity: number, opacities: {dimmed: number; bright: number; split: (RunSplit | null)[]} | null = null): void {
+        marks: boolean, own: number, tiers: number, opacity: number, opacities: {dimmed: number; bright: number; split: (RunSplit | null)[]} | null = null,
+        above: number[] = []): void {
         const mesh = this.mesh!;
-        const meta = (this.builtWith?.graph ?? this.graph).routes.get(mesh.groupRoutes[run[0]]);
+        const routes = (this.builtWith?.graph ?? this.graph).routes;
+        const cased = (gi: number) => routes.get(mesh.groupRoutes[gi])?.casing !== false;
+        const shows = (gi: number) => {
+            const look = mesh.groupLooks[gi];
+            return this.dashColor(look.color)[3] > 0 || (!!look.dashColor && this.dashColor(look.dashColor)[3] > 0);
+        };
         const periodOf = (look: LaneLook): [number, number] =>
             look.dash ? [look.dash[0] * dashStyle.width, look.dash[1] * dashStyle.width] : [0, 0];
         const fade = this.fade;
@@ -1843,33 +1957,81 @@ export class LaneLayer implements CustomLayerInterface {
         const setOpacity = (pass: Pass) => {
             if (lit) shader.set1('u_opacity', pass === 'bright' ? opacities!.bright : opacities!.dimmed);
         };
-        if (this.casing && meta?.casing !== false) {
+        if (this.casing && run.some(cased)) {
             shader.set1('u_outset', style.width / 2 + style.casingWidth + aa);
             shader.set4v('u_override', this.casing);
-            for (const pass of passes) for (const gi of run) {
-                if (pass === 'bright' && !split![gi]) continue;
-                setOpacity(pass);
+            if (own >= 0) {
+                // Not on the route's own fill. Where it is drawn, or already shows, the pixel is
+                // no fill's any more, so a later piece of the route below is cased over it.
+                gl.stencilFunc(tiers & OWN_BELOW ? gl.NOTEQUAL : gl.ALWAYS, own, OWN_ID);
+                gl.stencilOp(gl.KEEP, gl.ZERO, gl.ZERO);
+                if (!once) shader.set1('u_cover', COVER_ANY);
+            }
+            // With no color between them, dots are cased dot by dot and dashes dash by dash,
+            // ends as well as sides: a solid casing would show through the gaps as a line.
+            // The casing takes its width from each end of the gap, so the dashes keep
+            // their length.
+            const casingOf = (gi: number, pass: Pass) => {
                 const look = mesh.groupLooks[gi];
-                // With no color between them, dots are cased dot by dot and dashes dash by dash,
-                // ends as well as sides: a solid casing would show through the gaps as a line.
-                // The casing takes its width from each end of the gap, so the dashes keep
-                // their length.
-                const shaped = !!look.dash && !look.dashColor;
-                const drawCasing = shaped ? () => drawDashes(gi, look, pass, style.casingWidth) : () => draw(gi, pass);
-                if (once) {
-                    // Full fragments set the mark, partial ones only test it.
+                if (look.dash && !look.dashColor) drawDashes(gi, look, pass, style.casingWidth);
+                else draw(gi, pass);
+            };
+            // The dimmed casings the route draws in later tiers (see `OWN_HOLD`). Only where a
+            // casing sets a mark at all, which a dim always asks for when it has a buffer.
+            const held = once && own > 0 && lit ? above.filter(cased) : [];
+            const hold = (on: boolean) => {
+                gl.colorMask(false, false, false, false);
+                gl.stencilMask(OWN_HOLD);
+                gl.depthMask(true);
+                shader.set1('u_cover', COVER_FULL);
+                if (on) {
+                    // As a dimmed casing takes the mark, and no nearer one is touched.
+                    gl.stencilFunc(gl.ALWAYS, OWN_HOLD, 0xff);
+                    gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
                     gl.depthFunc(gl.LESS);
                     this.depthAt(gl, DEPTH_MARK);
-                    gl.depthMask(true);
-                    shader.set1('u_cover', COVER_FULL);
-                    drawCasing();
-                    gl.depthMask(false);
-                    shader.set1('u_cover', COVER_PARTIAL);
-                    drawCasing();
-                    shader.set1('u_cover', COVER_ALL);
                 } else {
-                    drawCasing();
+                    gl.stencilFunc(gl.EQUAL, OWN_HOLD, OWN_HOLD);
+                    gl.stencilOp(gl.KEEP, gl.ZERO, gl.ZERO);
+                    gl.depthFunc(gl.ALWAYS);
+                    this.depthAt(gl, DEPTH_CLEAR);
                 }
+                for (const gi of held) casingOf(gi, 'dimmed');
+                gl.depthMask(false);
+                shader.set1('u_cover', COVER_ALL);
+                gl.stencilMask(0xff);
+                gl.colorMask(true, true, true, true);
+                gl.stencilFunc(tiers & OWN_BELOW ? gl.NOTEQUAL : gl.ALWAYS, own, OWN_ID);
+                // A casing the hold refuses is over no casing that shows: the name under it stays.
+                gl.stencilOp(gl.KEEP, on ? gl.KEEP : gl.ZERO, gl.ZERO);
+            };
+            for (const pass of passes) {
+                const holding = pass === 'bright' && held.length > 0;
+                if (holding) hold(true);
+                for (const gi of run) {
+                    if (!cased(gi) || (pass === 'bright' && !split![gi])) continue;
+                    setOpacity(pass);
+                    if (once) {
+                        // Full fragments set the mark, partial ones only test it.
+                        gl.depthFunc(gl.LESS);
+                        this.depthAt(gl, DEPTH_MARK);
+                        gl.depthMask(true);
+                        shader.set1('u_cover', COVER_FULL);
+                        casingOf(gi, pass);
+                        gl.depthMask(false);
+                        shader.set1('u_cover', COVER_PARTIAL);
+                        casingOf(gi, pass);
+                        shader.set1('u_cover', COVER_ALL);
+                    } else {
+                        casingOf(gi, pass);
+                    }
+                }
+                if (holding) hold(false);
+            }
+            if (own >= 0) {
+                gl.stencilFunc(gl.ALWAYS, 0, 0xff);
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+                if (!once) shader.set1('u_cover', COVER_ALL);
             }
         }
         if (once) {
@@ -1898,9 +2060,36 @@ export class LaneLayer implements CustomLayerInterface {
                 shader.set1('u_cover', COVER_ALL);
             };
             setOpacity(pass);
+            // With no mark to clear after it, the fill names its pixels as it paints them.
+            const naming = own >= 0 && !once && !paintOnce;
+            // Mid-fade a dash that has barely begun to show would name its pixels too: there the
+            // names wait for a draw of their own, which keeps the fragments half covered or more.
+            const direct = naming && !fade;
+            // Only a fill that blends minds what its route has filled already.
+            const blends = paintOnce && pass !== 'bright';
+            const sparing = blends && (tiers & OWN_BELOW) !== 0;
+            // A fill that shows nothing is on top of nothing: named, it would let a casing of
+            // the route under it through, onto that route's own fill.
+            const named = own >= 0 ? groups.filter(shows) : groups;
+            const unnamed = named.length < groups.length ? groups.filter((gi) => !shows(gi)) : [];
+            const shape = (list: number[]) => {
+                for (const gi of list) {
+                    const look = mesh.groupLooks[gi];
+                    if (look.dash && !look.dashColor) drawDashes(gi, look, pass);
+                    else draw(gi, pass);
+                }
+            };
+            if (direct) {
+                gl.stencilFunc(gl.ALWAYS, own | OWN_SOFT, 0xff);
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+                shader.set1('u_cover', COVER_ANY);
+            } else if (sparing) {
+                gl.stencilFunc(gl.NOTEQUAL, own, 0xff);
+            }
             for (const gi of paintOnce ? [...groups].reverse() : groups) {
                 const look = mesh.groupLooks[gi];
                 const dash = look.dash;
+                if (direct && unnamed.length) gl.stencilOp(gl.KEEP, gl.KEEP, shows(gi) ? gl.REPLACE : gl.KEEP);
                 if (dash && look.dashColor && paintOnce) {
                     // The dashes claim their pixels before the dash color, which
                     // would show through them; their soft edges go over it after.
@@ -1930,23 +2119,45 @@ export class LaneLayer implements CustomLayerInterface {
                     fill(() => draw(gi, pass), DEPTH_FILL);
                 }
             }
+            if (direct) {
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+                shader.set1('u_cover', COVER_ALL);
+            } else if (naming) {
+                gl.stencilFunc(gl.ALWAYS, own | OWN_SOFT, 0xff);
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+                gl.colorMask(false, false, false, false);
+                shader.set1('u_cover', COVER_HALF);
+                shape(named);
+                shader.set1('u_cover', COVER_ALL);
+                gl.colorMask(true, true, true, true);
+            }
             if (once || paintOnce) {
                 // Clear both marks in the fill's shape; uncolored dash gaps still show casing.
+                // The same draw names the pixels.
                 gl.depthFunc(gl.ALWAYS);
                 gl.colorMask(false, false, false, false);
                 gl.depthMask(true);
                 this.depthAt(gl, DEPTH_CLEAR);
                 shader.set1('u_cover', COVER_HALF);
-                for (const gi of groups) {
-                    const look = mesh.groupLooks[gi];
-                    if (look.dash && !look.dashColor) drawDashes(gi, look, pass);
-                    else draw(gi, pass);
+                if (own >= 0) gl.stencilFunc(gl.ALWAYS, own | OWN_SOFT, 0xff);
+                shape(unnamed);
+                if (own >= 0) gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+                shape(named);
+                gl.depthMask(false);
+                if (blends && tiers & OWN_ABOVE) {
+                    // And once more where the fill is whole, which keeps a later piece off it.
+                    gl.stencilFunc(gl.ALWAYS, own, 0xff);
+                    shader.set1('u_cover', COVER_FULL);
+                    shape(named);
                 }
                 shader.set1('u_cover', COVER_ALL);
-                gl.depthMask(false);
                 gl.colorMask(true, true, true, true);
                 gl.depthFunc(gl.LEQUAL);
                 this.depthAt(gl, 0);
+            }
+            if (own >= 0) {
+                gl.stencilFunc(gl.ALWAYS, 0, 0xff);
+                gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
             }
         }
         // The caller draws the next route at the dimmed opacity it set.
@@ -2211,6 +2422,57 @@ function isWebGL2(gl: AnyGlContext): gl is WebGL2RenderingContext {
     return typeof (gl as WebGL2RenderingContext).createVertexArray === 'function';
 }
 
+/**
+ * An id from 1 to `OWN_ID` for every route the mesh draws in more than one tier (see
+ * `OWN_SOFT`). With more such routes than ids, routes that meet at no node share one: their
+ * pieces lie together only where two paths cross without a node, and there the casing of one
+ * is left off the other's fill, and its fill too if it is translucent. Of the ids none of the
+ * routes it meets has, a route takes the one fewest routes have, so two routes that do cross
+ * that way seldom share one. A route that meets more routes than there are ids takes the id
+ * fewest of them have.
+ *
+ * @internal
+ */
+export function tieredRouteIds(mesh: Pick<Mesh, 'groups' | 'groupRoutes' | 'groupTiers'>, graph: Pick<LineGraph, 'nodes' | 'edges'>): Map<string, number> {
+    const first = new Map<string, number>();
+    const tiered = new Set<string>();
+    for (let gi = 0; gi < mesh.groups.length; gi++) {
+        if (!mesh.groups[gi][1]) continue;
+        const route = mesh.groupRoutes[gi];
+        const tier = first.get(route);
+        if (tier === undefined) first.set(route, mesh.groupTiers[gi]);
+        else if (tier !== mesh.groupTiers[gi]) tiered.add(route);
+    }
+    const ids = new Map<string, number>();
+    if (tiered.size <= OWN_ID) {
+        for (const route of tiered) ids.set(route, ids.size + 1);
+        return ids;
+    }
+    const met = new Map<string, Set<string>>();
+    for (const route of tiered) met.set(route, new Set());
+    for (const node of graph.nodes) {
+        const here = new Set<string>();
+        for (const port of node.ports) for (const route of graph.edges[port.edge].routes) if (tiered.has(route)) here.add(route);
+        for (const a of here) for (const b of here) if (a !== b) met.get(a)!.add(b);
+    }
+    const taken = new Uint32Array(OWN_ID + 1);
+    const used = new Uint32Array(OWN_ID + 1);
+    for (const route of tiered) {
+        taken.fill(0);
+        for (const other of met.get(route)!) {
+            const id = ids.get(other);
+            if (id) taken[id]++;
+        }
+        let best = 1;
+        for (let id = 2; id <= OWN_ID; id++) {
+            if (taken[id] < taken[best] || (taken[id] === taken[best] && used[id] < used[best])) best = id;
+        }
+        ids.set(route, best);
+        used[best]++;
+    }
+    return ids;
+}
+
 /** The context's offscreen target at the drawing buffer's size, made or remade as needed, or null. */
 function acquireOffscreen(gl: WebGL2RenderingContext): {target: Offscreen; composite: Composite} | null {
     const share = offscreens.get(gl);
@@ -2222,7 +2484,10 @@ function acquireOffscreen(gl: WebGL2RenderingContext): {target: Offscreen; compo
         releaseOffscreen(gl, target);
         target = share.target = null;
     }
-    if (!target) target = share.target = createOffscreen(gl, width, height);
+    if (!target && !(share.refused && share.refused[0] === width && share.refused[1] === height)) {
+        target = share.target = createOffscreen(gl, width, height);
+        share.refused = target ? null : [width, height];
+    }
     if (share.composite === undefined) share.composite = buildComposite(gl);
     return target && share.composite ? {target, composite: share.composite} : null;
 }
@@ -2239,12 +2504,13 @@ function createOffscreen(gl: WebGL2RenderingContext, width: number, height: numb
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
-    // Two depth values a hair apart need more than the 16 bits some buffers have.
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    // Two depth values a hair apart need more than the 16 bits some buffers have. The stencil
+    // bits name each pixel's route (see `OWN_SOFT`).
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, width, height);
     const bound = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, depth);
     const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, bound);
     const target = {framebuffer, color, depth, width, height};

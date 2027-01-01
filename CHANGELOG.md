@@ -3,6 +3,48 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- What is drawn over what is now settled at each junction. The map is
+  drawn in tiers: the lanes and every lane end first, then the routes
+  that pass through each junction, over the lane ends there and over the
+  routes they cross. One order for the whole map could not suit every
+  junction, so a lane end was drawn over a passing route at some of them
+  and showed as a cut in it. That no longer happens. Where two routes
+  cross, which is on top is read at that junction: a route is not drawn
+  between the lanes of a group it crosses, and at a fork the branch that
+  turns more goes over.
+- A junction keeps the same tiers at every zoom, lane size, and viewport,
+  as `Layout.drawOrder` did and still does. The exception is a junction
+  beside an edge too short to draw at a zoom: the nodes at its two ends
+  are one junction at that zoom, with tiers of its own. `drawOrder` now
+  orders the routes within a tier and decides wherever a junction
+  prefers neither of two routes.
+- A lane changes tier on a short stretch of its own next to the junction,
+  cut square against the rest of the lane. Where the casing is wider than
+  the gap between two lanes, such a stretch is narrowed at its cut by the
+  overlap, so the line between the two lanes does not step there.
+- The layer draws a route once for each tier it has pieces in, so it
+  makes about three times the draw calls on a dense network. See
+  "The draw" in `docs/performance.md` for what that costs on a phone.
+- Where a route has pieces in more than one tier, the layer keeps the
+  casing of an upper piece off the route's own fill below it, and blends
+  two translucent pieces of the route once. To do so it names the route
+  of each pixel in a stencil buffer of its own offscreen buffer. So a
+  look with a casing is now drawn into the offscreen buffer on such a
+  map, and laid on the map once, as a translucent look already was.
+  MapLibre's stencil buffer is still never written.
+
+### Added
+
+- `LanePath.tier`, `liftStart`, `liftEnd`, `trimStart` and `trimEnd` say
+  which tier a path is drawn in, and which stretch of a lane goes up to
+  its route's tier at a junction. They are optional and absent on most
+  paths. Code that draws `Layout.paths` itself can ignore them and draw
+  each route in `drawOrder`, as before.
+
 ## 1.11.0 - 2026-12-30
 
 ### Changed

@@ -299,9 +299,9 @@ in the fragment shader. It adds:
   tested at the layer's depth against the map's depth buffer, so an opaque
   layer above covers the lanes. Kept in the map's depth buffer, clearing
   a mark wrote a farther depth over such a layer's, and a later route's
-  lanes showed through it. The mark is not in the stencil buffer, where
-  MapLibre keeps tile clipping masks that a custom layer has no way to
-  invalidate.
+  lanes showed through it. The mark is not in the map's stencil buffer,
+  where MapLibre keeps tile clipping masks that a custom layer has no way
+  to invalidate.
 - A translucent fill is blended once per pixel too. A route's pieces
   overlap at every joint, in their caps and joins, so a dimmed lane
   would show a bright spot at each one. The fill keeps a second mark,
@@ -309,26 +309,118 @@ in the fragment shader. It adds:
   different routes still blend where they cross. On a two-color dashed
   lane, the dashes take their pixels first and the dash color fills the
   rest, so the dash color does not show through the dashes.
+- A route's casing is kept off the route's own fill. A route is drawn
+  once for each tier it has pieces in (see below), and a piece in an
+  upper tier can lie over one in a lower tier: at a narrow fork, or where
+  a lane bends back next to a junction. Its casing would land on the
+  route's own fill there, as a dark tick inside the lane. So each pixel
+  names the route whose fill was drawn on it last, and a casing leaves
+  alone the pixels that name its own route. A translucent fill leaves
+  alone the ones its route has already filled whole, so two pieces of a
+  route blend once where they overlap. Only a fill that covers its pixel
+  whole keeps a later one off it, so along the soft edge of the lower
+  piece the two still blend, a device pixel wide, and so do two
+  translucent casings. A fill that shows nothing, of a route with a
+  transparent color, names no pixel. The name is a stencil value in the
+  layer's offscreen buffer, never in the map's stencil buffer. So a look
+  with a casing is drawn into that buffer wherever a route has pieces in
+  more than one tier, translucent or not. There are 63 names, for the
+  routes that have pieces in more than one tier in the built area: the
+  view and the margin around it, or the whole map with `cull: false`.
+  Where the built area holds more such routes, routes that meet at no
+  node share a name, spread evenly. Two routes that share one and cross
+  without a node, as at a bridge, are drawn there as if they were one
+  route: the upper one's casing is left off the lower one's fill, and so
+  is the upper one's fill if it is translucent.
+- Under a highlight that dims the map and keeps some edges bright, a
+  route's bright casings are drawn after its dimmed ones. A dimmed piece
+  has then taken the mark, so a casing at full strength never lies under
+  the dimmed fill of its own route. Where the dimmed piece is in a later
+  tier than the bright one, it has taken nothing yet. So before a tier
+  draws a route's bright casings, it takes the mark wherever the route's
+  dimmed casings of later tiers will set it, and gives it back after
+  them. One more stencil bit says which pixels to give back. With the
+  layer's `opacity` below 1 as well, the bright fill shows what is under
+  it, and on that stretch it has no casing under it: the dimmed casing
+  of the later tier is kept off the route's own fill. The bright lane is
+  a little lighter there.
 
-Each route is drawn in one pass, in one order for the whole map. That
-order decides what is seen wherever lanes meet, and three things can go
-wrong. Where a route crosses a group of lanes that turn together, it can
-be drawn between them, and then it passes over one lane of the group and
-under the next. A lane that ends at a junction can be drawn over a route
-that passes it, and its end shows as a cut in that route. And a fork can
-be drawn with the wrong branch on top, as described below. The drawing
-order is the one that costs least by these three counts. This is not from
-the cited papers either. It was worked out for this project.
+What is drawn over what is settled junction by junction. One order for
+the whole map cannot suit every junction: where one junction wants a
+route above another, the next may want it below. So the map is drawn in
+tiers, from tier 0 up, and each route of a tier is drawn in one pass.
+This is not from the cited papers either. It was worked out for this
+project.
+
+Tier 0 holds the lanes on every edge, and every piece that ends in its
+junction. A route that passes through a junction has its connectors
+there in one tier. If a lane of another route ends in the junction, that
+tier is above tier 0. So a lane end is never drawn over a passing route,
+where it would show as a cut in that route. The tier is also one above
+the highest route under it that it crosses there. Routes that do not
+cross share a tier, so a map needs as many tiers as its busiest junction
+and no more: three or four on a dense trail network.
+
+Which of two routes that cross at a junction is under the other is read
+at that junction. Where a route crosses a group of lanes that turn
+together, it is drawn above the whole group or below it. Drawn between
+them, it would pass over one lane of the group and under the next. At a
+fork, the branch that turns more goes over, as described below. Where
+the junction prefers neither route, the order for the whole map decides,
+which is also described below.
+
+A junction's tiers are read from the graph and its lane orders, never
+from a layout. So a junction has the same tiers at every zoom, at every
+lane size, and in every viewport, and no route pops above another as the
+map zooms. The exception is a junction that changes shape: nodes joined
+by an edge too short to draw at a zoom are one junction at that zoom,
+with tiers of its own. There, the connectors can cross differently from
+the paths they stand for, and the tiers do not see that crossing.
+
+A lane has to be in its route's tier before it reaches the junction. A
+connector swings wide of its lanes, so a piece of another route in a
+lower tier can lie over the last of a lane. So the last stretch of a
+lane next to a junction its route passes is drawn in the route's tier
+there. The stretch is two lane spacings long and at most half the lane.
+It is never shorter than the round end of a connector's casing reaches
+back along the lane. Where a lane of another leg of the junction runs
+beside it at a narrow angle, under it at the junction and over it
+farther back, the stretch runs on until the two are clear of each other,
+up to eight lane spacings. Past that, they are two paths side by side,
+and they change places where the stretch ends.
+
+The lane is cut square where the stretch begins. Both parts hold the
+same two corners at the cut, so no pixel of it is drawn twice or left
+out. The cut leans a tenth of the half width into the upper part, so the
+upper part's casing begins under its own fill. A joint between a lane
+and a connector in another tier is cut the same way, on the miter of
+the two, in place of two round ends: a round end would reach back over
+the piece in the lower tier. A lane with open gaps between its dashes,
+or a dotted one, is not cut in two. Its pattern and its ends are worked
+out over the whole lane, so it stays in tier 0 and changes tier where it
+meets its connector.
+
+A casing wider than the gap between two lanes lies over the edge of the
+lane drawn first. Along a lane that is its neighbor's casing over its
+own edge. In a stretch that is above the neighbor, it is the other way
+round, and the line between the two lanes would step sideways at the
+cut. So such a stretch is narrowed at its cut by the width of that
+overlap, on the neighbor's side, and widens to its full width at the
+junction. The line between the two lanes then crosses over along the
+stretch. A highlighted route is drawn over every other, so its stretches
+keep their width.
+
+Within a tier, and wherever a junction prefers neither of two routes,
+one order for the whole map decides. It is the order that would go wrong
+least if it were the only rule, by three counts. A route can be drawn
+between the lanes of a group it crosses. A lane that ends at a junction
+can be drawn over a route that passes it. And a fork can be drawn with
+the wrong branch on top. The order is the one that costs least by these
+three counts.
 
 The order is worked out once, from the graph and its lane orders. It does
-not read the layout, so it is the same at every zoom, at every lane size,
-and in every viewport. An order chosen again at each zoom changes
-wherever two near-equal answers trade places, and then a whole route
-pops above another as the map zooms. The cost of one order for every zoom
-is that it can be worse at a single zoom than the best order for that
-zoom alone. Above all, the connectors of a merged junction can cross
-differently from the paths they stand for, and the order does not see
-that crossing.
+not read the layout, so it too is the same at every zoom, at every lane
+size, and in every viewport.
 
 A bundle can fork with its routes on both branches, as where a course
 passes a junction twice: once straight on and once turning. Each lane's
@@ -346,7 +438,10 @@ The search adds up what an order costs. A route drawn between the lanes
 it crosses costs the most, once for every place it happens. A lane end
 drawn over a route on another edge at its node costs far less, once for
 every such end and route. A fork crossing drawn with the straighter
-branch on top costs less than half a lane end.
+branch on top costs less than half a lane end. The order of the routes
+that cross at one junction is found by the same search, with the costs
+of that junction alone and no lane ends, as the tiers keep every lane
+end under the routes that pass it.
 
 A lane end does not always count in full. An edge that is short on
 screen is merged into a junction, or is too small to read, and its lane

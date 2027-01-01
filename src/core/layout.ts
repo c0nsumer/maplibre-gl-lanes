@@ -6,7 +6,8 @@
 
 import type {GraphEdge, LaneAppearance, LineGraph} from './graph.js';
 import {openFolds} from './folds.js';
-import {stackingOrder} from './stacking.js';
+import {stackingOrder, graphSignature} from './stacking.js';
+import {junctionTiers, tierTerms, type TierTerms} from './tiers.js';
 import {
     boundsIntersect,
     connectorCurve,
@@ -64,6 +65,50 @@ export interface LanePath {
     node?: number;
     /** Connectors only: the drawn edges the whole connector joins, arrived on and left on. */
     between?: [number, number];
+    /**
+     * The tier the piece is drawn in, 0 where absent. Tier 0 holds every lane and every piece
+     * that ends in its junction; a connector that passes through a junction is in a tier above
+     * the lane ends and the connectors it is drawn over there (see `tiers.ts`). Tiers are drawn
+     * from 0 up, and within a tier each route in a pass of its own, in the graph's one order.
+     */
+    tier?: number;
+    /**
+     * Lanes only: the tier and the length in px of the stretch at the lane's start (`liftStart`)
+     * and at its end (`liftEnd`) that goes up with the route's connectors at that junction.
+     * A connector swings wide of its lanes, so a piece of another route in a lower tier can lie
+     * over the last of a lane, and a lane left in tier 0 there would be drawn into by it. The
+     * stretch also puts the change of tier on the lane, where the line is plain: at the cut a
+     * connector may leave at an angle, fork, or begin with a segment under a pixel long.
+     */
+    liftStart?: [number, number];
+    liftEnd?: [number, number];
+    /**
+     * Lanes only: how far, in px, the stretch at the lane's start (`trimStart`) and at its end
+     * (`trimEnd`) stands in at its cut, on the side of `(uy, -ux)` for a lane that runs along
+     * `(ux, uy)` and on the other side. The stretch runs out to its full width at the junction.
+     * A casing wider than the gap between two lanes lies over the edge of the lane drawn
+     * first. Where the stretch is drawn over a neighbor that is drawn over the rest of the
+     * lane, that edge would change sides at the cut, a step in the line between the two lanes.
+     * Trimmed, the stretch leaves the neighbor's casing where it is at the cut, and the line
+     * between them crosses over the length of the stretch.
+     */
+    trimStart?: [number, number];
+    trimEnd?: [number, number];
+}
+
+/**
+ * Whether a lane of this look can be built in parts, each in a tier of its own. Dashes with open
+ * gaps hold their ends and their pattern over the whole lane, and dots are placed along the whole
+ * lane as shapes of their own, whatever lies between them. Such a lane stays whole in tier 0 and
+ * changes tier where it meets its connector.
+ */
+export function liftable(look: LaneLook): boolean {
+    return !look.dash || (look.dash[0] > 0 && !!look.dashColor);
+}
+
+/** Whether a lane of this look has a casing along its whole length, not one shaped to dashes or dots. */
+function casedAlong(look: LaneLook): boolean {
+    return !look.dash || !!look.dashColor;
 }
 
 export interface Layout {
@@ -212,6 +257,8 @@ interface ConnMember {
     forked?: boolean;
     /** Set on the fallback connector of a route that starts or ends inside the junction. */
     plan?: TailPlan;
+    /** The tier its pieces are drawn in (see `LanePath.tier`). */
+    tier: number;
 }
 
 /** Connectors making the same turn between the same two edges: one clique (see `buildGroup`). */
@@ -261,12 +308,26 @@ interface ZoomState {
     /** Per junction: its connector groups and its tails, planned on first use. */
     groups: (ConnGroup[] | undefined)[];
     tails: (TailPlan[] | undefined)[];
+    /** Per node: its junction. */
+    junctionAt: Int32Array;
+    /** Per junction: the tier of each route's connectors there (see `junctionTiers`), on first use. */
+    tiers: (ReadonlyMap<string, number> | undefined)[];
+    /** The graph's terms for `junctionTiers`, on first use. */
+    tierTerms?: TierTerms;
+    /** `graphSignature` of the graph when this state was made. */
+    signature: string;
     /** Whether a route continues through an edge end, at `(edge * 2 + end) * routeCount + routeIndex`. */
     continues: Uint8Array;
     frontA: Float64Array;
     frontB: Float64Array;
     mergedEdges: number[];
     drawOrder: string[];
+    /** Each route's place in `drawOrder`. */
+    drawRank: Map<string, number>;
+    /** Per lane key: the tiers of the lane's stretches (see `liftsOf`); null where it has no lane. */
+    lifts: (Lifts | null | undefined)[];
+    /** Per edge end, at `edge * 2 + end`: how long the stretches of its lanes are (see `reachOf`). */
+    reach: (number | undefined)[];
     preparedPx: (Polyline | undefined)[];
     /** Per lane key: the lane, and the path emitted for it; null where it has none. */
     lanes: (Lane | undefined)[];
@@ -501,14 +562,25 @@ function zoomState(g: LineGraph, zoom: number, style: LaneSizes, smooth: boolean
     }
 
     // One order for the graph, the same at every zoom: see stacking.ts.
-    const drawOrder = stackingOrder(g);
+    // Read once: the tiers are kept under the same signature (see `tiersOf`).
+    const signature = graphSignature(g);
+    const drawOrder = stackingOrder(g, signature);
 
+    const junctionAt = new Int32Array(g.nodes.length);
+    junctions.forEach((j, ji) => {
+        for (const n of j.nodes) junctionAt[n] = ji;
+    });
     const st: ZoomState = {
         graph: g, zoom, scale, spacing, width, casing, smooth, openFolds, laneStyle, looks: new Map(),
         routeIndex, routeCount, offsets,
         simplePx, edgeLen, dirA, dirB,
         short, junctions, groups: new Array(junctions.length), tails: new Array(junctions.length),
+        junctionAt, tiers: new Array(junctions.length),
         continues, frontA, frontB, mergedEdges, drawOrder,
+        signature,
+        drawRank: new Map(drawOrder.map((r, i) => [r, i])),
+        lifts: new Array(E * routeCount),
+        reach: new Array(2 * E),
         preparedPx: new Array(E),
         lanes: new Array(E * routeCount),
         lanePaths: new Array(E * routeCount),
@@ -531,6 +603,7 @@ function planJunction(st: ZoomState, ji: number): {groups: ConnGroup[]; tails: T
     const byKey = new Map<string, ConnGroup>();
     const groups: ConnGroup[] = [];
     const keyed = new Map<number, number>();
+    const tiers = tiersOf(st, ji);
     for (const t of j.transitions) {
         const pu = j.ports[t.u];
         const pv = j.ports[t.v];
@@ -549,7 +622,7 @@ function planJunction(st: ZoomState, ji: number): {groups: ConnGroup[]; tails: T
         const again = keyed.get(own) ?? 0;
         keyed.set(own, again + 1);
         if (again) own += again * 4 * st.graph.edges.length * st.graph.edges.length * st.routeCount;
-        grp.members.push({route: t.route, key: own, pu, pv, lateral, lateralOut, via: t.via});
+        grp.members.push({route: t.route, key: own, pu, pv, lateral, lateralOut, via: t.via, tier: tiers.get(t.route) ?? 0});
     }
     // Forks inside the junction: one route on two connectors over one merged edge.
     const crossings = new Map<string, ConnMember[]>();
@@ -583,7 +656,8 @@ function planJunction(st: ZoomState, ji: number): {groups: ConnGroup[]; tails: T
         groups.push({
             edgeU: u, edgeV: v,
             members: [{
-                route: t.route, pu: p, pv: p, lateral: 0, lateralOut: 0, via: [], plan,
+                // A piece that ends in the junction stays in tier 0, under every route that passes.
+                route: t.route, pu: p, pv: p, lateral: 0, lateralOut: 0, via: [], plan, tier: 0,
                 key: t.side === 'end' ? connKey(st, t.route, u, p.end, v, step.forward ? 'a' : 'b') : connKey(st, t.route, u, step.forward ? 'b' : 'a', v, p.end),
             }],
         });
@@ -612,6 +686,15 @@ function offsetTravel(st: ZoomState, edge: number, route: string, forward: boole
 /** Whether a route continues through one end (0 = a, 1 = b) of an edge. */
 function continuesThrough(st: ZoomState, edge: number, end: 0 | 1, route: string): boolean {
     return st.continues[(2 * edge + end) * st.routeCount + st.routeIndex.get(route)!] !== 0;
+}
+
+/**
+ * Whether a route passes through the junction at one end of an edge and out of it again. A route
+ * that continues there only to end inside a merged junction does not: its piece in the junction
+ * stays in tier 0, and so does the lane that leads to it.
+ */
+function passesThrough(st: ZoomState, edge: number, end: 0 | 1, route: string): boolean {
+    return (st.continues[(2 * edge + end) * st.routeCount + st.routeIndex.get(route)!] & PASSES) !== 0;
 }
 
 /** Interned, so paths with the same look share one object. */
@@ -764,13 +847,198 @@ function easedSoloLane(line: Polyline, offset: number, holdA: boolean, holdB: bo
     return {points, anchors};
 }
 
+function tiersOf(st: ZoomState, ji: number): ReadonlyMap<string, number> {
+    return st.tiers[ji] ??= junctionTiers(st.tierTerms ??= tierTerms(st.graph, st.signature), st.junctions[ji].nodes, st.drawOrder);
+}
+
+/**
+ * How much of a lane goes up with its route's connectors (see `LanePath.liftStart`), in lanes.
+ * On the maps this was measured on, a lower piece of another route lay over the lane behind its
+ * cut at one lane end in fifty, and within two lanes of the cut at nine in ten of those.
+ */
+const LIFT_LANES = 2;
+
+/**
+ * The most a stretch grows to stay over a lane of another leg (see `reachOf`), in lanes. Two
+ * trails that run beside each other for longer than this are left as the lanes' own order has them.
+ */
+const LIFT_MAX_LANES = 8;
+
+/** The point `d` px along a polyline from one of its ends; the far end if it is shorter. */
+function pointFromEnd(p: Polyline, end: 0 | 1, d: number): Vec {
+    const n = p.length;
+    let left = d;
+    for (let k = 0; k + 2 < n; k += 2) {
+        const i = end ? n - 2 - k : k, j = end ? i - 2 : i + 2;
+        const l = Math.hypot(p[j] - p[i], p[j + 1] - p[i + 1]);
+        if (l >= left && l > 0) return [p[i] + (p[j] - p[i]) * left / l, p[i + 1] + (p[j + 1] - p[i + 1]) * left / l];
+        left -= l;
+    }
+    return end ? [p[0], p[1]] : [p[n - 2], p[n - 1]];
+}
+
+/** The least distance from a point to the first `limit` px of a polyline, from one of its ends. */
+function distanceNearEnd(p: Polyline, end: 0 | 1, x: number, y: number, limit: number): number {
+    const n = p.length;
+    let best = Infinity, run = 0;
+    for (let k = 0; k + 2 < n && run < limit; k += 2) {
+        const i = end ? n - 2 - k : k, j = end ? i - 2 : i + 2;
+        const dx = p[j] - p[i], dy = p[j + 1] - p[i + 1], len = dx * dx + dy * dy;
+        const t = len ? Math.max(0, Math.min(1, ((x - p[i]) * dx + (y - p[i + 1]) * dy) / len)) : 0;
+        best = Math.min(best, Math.hypot(x - p[i] - t * dx, y - p[i + 1] - t * dy));
+        run += Math.sqrt(len);
+    }
+    return best;
+}
+
+/**
+ * How long the stretches of an edge's lanes are at one of its ends, px: the same for every lane
+ * of the edge, so two that go up to one tier change together. `LIFT_LANES`, and more where the
+ * lanes of two legs meet at a narrow angle: there a lane of the other leg can lie over this one
+ * well behind the junction, and where it is the one drawn on top outside the stretch, the two
+ * would change places at the cut. The stretch runs on until they are clear of each other.
+ */
+function reachOf(st: ZoomState, edge: number, end: 0 | 1): number {
+    const hit = st.reach[edge * 2 + end];
+    if (hit !== undefined) return hit;
+    const g = st.graph;
+    const e = g.edges[edge];
+    const node = end ? e.b : e.a;
+    const tiers = tiersOf(st, st.junctionAt[node]);
+    // The connector a stretch joins has a round end there, and its casing reaches this far
+    // back along the lane: over a shorter stretch it would show on the part below the cut.
+    let reach = Math.max(LIFT_LANES * st.spacing, st.width / 2 + st.casing + 1);
+    // A fill under the other's casing, or nearer.
+    const near = st.width + st.casing;
+    const most = LIFT_MAX_LANES * st.spacing;
+    for (const route of tiers.size ? e.order : []) {
+        const tier = passesThrough(st, edge, end, route) ? tiers.get(route) ?? 0 : 0;
+        if (!tier || !liftable(lookOf(st, e, route))) continue;
+        const rank = st.drawRank.get(route) ?? 0;
+        const lane = laneOf(st, edge, route).points;
+        if (lane.length < 4) continue;
+        for (const port of g.nodes[node].ports) {
+            if (port.edge === edge || st.short[port.edge]) continue;
+            const f = g.edges[port.edge];
+            const fEnd = port.end === 'a' ? 0 : 1;
+            for (const other of f.order) {
+                // Only a lane drawn over this one outside the stretch, and under it inside.
+                if (other === route || (st.drawRank.get(other) ?? 0) < rank) continue;
+                const theirs = passesThrough(st, f.id, fEnd, other) && liftable(lookOf(st, f, other)) ? tiers.get(other) ?? 0 : 0;
+                if (theirs >= tier) continue;
+                const their = laneOf(st, f.id, other).points;
+                if (their.length < 4) continue;
+                let d = reach;
+                for (; d <= most; d += st.spacing / 2) {
+                    const [x, y] = pointFromEnd(lane, end, d);
+                    if (distanceNearEnd(their, fEnd, x, y, most + 4 * st.spacing) >= near) break;
+                }
+                if (d <= most) reach = d;
+            }
+        }
+    }
+    return (st.reach[edge * 2 + end] = reach);
+}
+
+/** The tiers a lane is drawn in: whole (`tier`), or a stretch at its start and at its end. */
+interface Lifts {
+    length: number;
+    tier: number;
+    start: [number, number] | null;
+    end: [number, number] | null;
+}
+
+function liftsOf(st: ZoomState, edge: number, route: string): Lifts | null {
+    const k = laneKey(st, edge, route);
+    const hit = st.lifts[k];
+    if (hit !== undefined) return hit;
+    const lane = laneOf(st, edge, route);
+    if (lane.points.length < 4) return (st.lifts[k] = null);
+    const e = st.graph.edges[edge];
+    const lifts: Lifts = {length: polylineLength(lane.points), tier: 0, start: null, end: null};
+    // An end the route stops at stays in tier 0, under whatever passes its junction.
+    const tierA = passesThrough(st, edge, 0, route) ? tiersOf(st, st.junctionAt[e.a]).get(route) ?? 0 : 0;
+    const tierB = passesThrough(st, edge, 1, route) ? tiersOf(st, st.junctionAt[e.b]).get(route) ?? 0 : 0;
+    if (tierA > 0 || tierB > 0) {
+        const length = lifts.length;
+        // The connector a stretch joins has a round end there, and its casing reaches this far
+        // back along the lane: over a shorter stretch it would show on the part below the cut.
+        const cap = st.width / 2 + st.casing + 1;
+        if (tierA === tierB || length >= 2 * cap) {
+            // Half the lane each at most, so the two ends never claim the same stretch.
+            if (tierA > 0) lifts.start = [tierA, Math.min(reachOf(st, edge, 0), length / 2)];
+            if (tierB > 0) lifts.end = [tierB, Math.min(reachOf(st, edge, 1), length / 2)];
+        } else if (length - cap < 1) {
+            // No room for a cut on the lane: it goes whole to the lower end's tier, and changes
+            // tier where it meets the upper end's connector.
+            lifts.tier = Math.min(tierA, tierB);
+        } else if (tierA > tierB) {
+            lifts.start = [tierA, cap];
+            if (tierB > 0) lifts.end = [tierB, length - cap];
+        } else {
+            lifts.end = [tierB, cap];
+            if (tierA > 0) lifts.start = [tierA, length - cap];
+        }
+    }
+    return (st.lifts[k] = lifts);
+}
+
+/** The tier a lane is drawn in `d` px from one of its ends. */
+function tierAlong(l: Lifts, look: LaneLook, end: 0 | 1, d: number): number {
+    if (!liftable(look)) return l.tier;
+    const near = end ? l.end : l.start, far = end ? l.start : l.end;
+    if (near && d < near[1]) return near[0];
+    if (far && d > l.length - far[1]) return far[0];
+    return l.tier;
+}
+
+/**
+ * How far a lane's stretch at one end stands in at its cut, on each side (see
+ * `LanePath.trimStart`), or null for a stretch that keeps its width.
+ */
+function trimOf(st: ZoomState, edge: number, route: string, end: 0 | 1, own: Lifts): [number, number] | null {
+    const lift = end ? own.end : own.start;
+    // No more than leaves the fill some width: a casing far wider than the lane is not a look
+    // this was made for, and a stretch trimmed past its middle would fold.
+    const over = Math.min(st.casing - (st.spacing - st.width), st.width / 2 - 0.25);
+    if (!lift || !(over > 1e-3)) return null;
+    const e = st.graph.edges[edge];
+    const at = e.order.indexOf(route);
+    const rank = st.drawRank.get(route) ?? 0;
+    const offset = st.offsets[laneKey(st, edge, route)];
+    let trim: [number, number] | null = null;
+    for (const q of [at - 1, at + 1]) {
+        if (q < 0 || q >= e.order.length) continue;
+        const other = e.order[q];
+        const theirs = liftsOf(st, edge, other);
+        if (!theirs) continue;
+        const look = lookOf(st, e, other);
+        // Only a casing that runs the length of the neighbor takes this lane's edge over.
+        if (!casedAlong(look) || st.graph.routes.get(other)?.casing === false) continue;
+        const theirRank = st.drawRank.get(other) ?? 0;
+        // Which of the two is drawn over the other just inside the cut, and just outside it.
+        const inside = tierAlong(theirs, look, end, Math.max(lift[1] - 1, lift[1] / 2));
+        const outside = tierAlong(theirs, look, end, lift[1] + 1);
+        const overInside = lift[0] > inside || (lift[0] === inside && rank > theirRank);
+        const underOutside = outside > own.tier || (outside === own.tier && theirRank > rank);
+        if (!overInside || !underOutside) continue;
+        // The side the neighbor's lane is offset to. Not read off the two lanes' ends: one that
+        // is cut back from the junction and one that is not end far apart on a curve.
+        const side = st.offsets[laneKey(st, edge, other)] > offset ? 0 : 1;
+        trim ??= [0, 0];
+        trim[side] = over;
+    }
+    return trim;
+}
+
 /** Null where the lane is too short to draw. */
 function lanePathOf(st: ZoomState, edge: number, route: string): LanePath | null {
     const k = laneKey(st, edge, route);
     const hit = st.lanePaths[k];
     if (hit !== undefined) return hit;
     const lane = laneOf(st, edge, route);
-    if (lane.points.length < 4) {
+    const lifts = liftsOf(st, edge, route);
+    if (!lifts) {
         st.lanePaths[k] = null;
         return null;
     }
@@ -779,6 +1047,13 @@ function lanePathOf(st: ZoomState, edge: number, route: string): LanePath | null
         route, look: lookOf(st, e, route), coords: lane.points, anchors: lane.anchors,
         kind: 'lane', travel: travelSign(e.direction.get(route)), startDistance: 0, edge,
     };
+    if (lifts.tier > 0) path.tier = lifts.tier;
+    if (lifts.start) path.liftStart = lifts.start;
+    if (lifts.end) path.liftEnd = lifts.end;
+    const trimStart = trimOf(st, edge, route, 0, lifts);
+    const trimEnd = trimOf(st, edge, route, 1, lifts);
+    if (trimStart) path.trimStart = trimStart;
+    if (trimEnd) path.trimEnd = trimEnd;
     st.lanePaths[k] = path;
     return path;
 }
@@ -1052,7 +1327,7 @@ function buildGroup(st: ZoomState, grp: ConnGroup): void {
             anchors[i] = node.x * st.scale;
             anchors[i + 1] = node.y * st.scale;
         }
-        st.connPaths.set(m.key, splitAtNodes(st, m.route, conn, anchors, memberSteps(m), m.pu.node, [grp.edgeU, grp.edgeV], false));
+        st.connPaths.set(m.key, splitAtNodes(st, m.route, conn, anchors, memberSteps(m), m.pu.node, [grp.edgeU, grp.edgeV], false, m.tier));
     }
 }
 
@@ -1211,7 +1486,7 @@ function buildViaConnector(st: ZoomState, m: ConnMember, from: Polyline, to: Pol
     slide.points[slide.points.length - 1] = to[1];
     const {points: coords, anchors} = removeLoopsAnchored(slide.points, slide.anchors, SNAP_HOOK_LANES * st.spacing);
     if (coords.length < 4) return false;
-    st.connPaths.set(m.key, splitAtNodes(st, m.route, coords, anchors, memberSteps(m), m.pu.node, [m.pu.edge, m.pv.edge], true));
+    st.connPaths.set(m.key, splitAtNodes(st, m.route, coords, anchors, memberSteps(m), m.pu.node, [m.pu.edge, m.pv.edge], true, m.tier));
     return true;
 }
 
@@ -1239,7 +1514,7 @@ function memberSteps(m: ConnMember): ConnStep[] {
  * highlight a front's length past the node. Where each cut falls is `nodeCut`'s. A piece with no
  * length joins its neighbor. Not from the cited papers; worked out for this project.
  */
-function splitAtNodes(st: ZoomState, route: string, coords: Polyline, anchors: Polyline, steps: ConnStep[], node: number, between: [number, number], slide: boolean): LanePath[] {
+function splitAtNodes(st: ZoomState, route: string, coords: Polyline, anchors: Polyline, steps: ConnStep[], node: number, between: [number, number], slide: boolean, tier = 0): LanePath[] {
     const g = st.graph;
     const cut: {c: Polyline; a: Polyline; step: ConnStep; length: number}[] = [];
     let c = coords, a = anchors;
@@ -1294,12 +1569,14 @@ function splitAtNodes(st: ZoomState, route: string, coords: Polyline, anchors: P
     }
     return kept.map(({c, a, step}) => {
         const e = g.edges[step.edge];
-        return {
+        const path: LanePath = {
             route, look: lookOf(st, e, route), coords: c, anchors: a, kind: 'connector',
             // `|| 0`: no direction walked backward is still 0, not the -0 the product gives.
             travel: (travelSign(e.direction.get(route)) * (step.forward ? 1 : -1) || 0) as 1 | -1 | 0,
             startDistance: 0, edge: step.edge, node, between,
         };
+        if (tier > 0) path.tier = tier;
+        return path;
     });
 }
 
@@ -1401,6 +1678,8 @@ interface JunctionTransition {
 
 /** One node, or several joined by merged edges; its ports are the drawn edge ends there. */
 interface Junction {
+    /** Its nodes, in the graph's order. */
+    nodes: number[];
     ports: JunctionPort[];
     transitions: JunctionTransition[];
     tails: JunctionTail[];
@@ -1448,7 +1727,8 @@ function buildJunctions(g: LineGraph, short: Uint8Array, edgeLen: Float64Array, 
     for (let n = 0; n < N; n++) {
         const root = find(n);
         let j = byRoot.get(root);
-        if (!j) byRoot.set(root, (j = {ports: [], transitions: [], tails: [], islands: [], edges: []}));
+        if (!j) byRoot.set(root, (j = {nodes: [], ports: [], transitions: [], tails: [], islands: [], edges: []}));
+        j.nodes.push(n);
         junctionOf[n] = j;
         for (const p of g.nodes[n].ports) {
             j.edges.push(p.edge);
@@ -1656,12 +1936,15 @@ function buildJunctions(g: LineGraph, short: Uint8Array, edgeLen: Float64Array, 
  * Uncapped cut-back per port, so bundles meeting at an angle do not overlap and lane changes get
  * room. Only ports a route continues through count: a lane that ends is tucked under.
  */
+/** The bit of `continues` for a route that leaves the junction again (see `passesThrough`). */
+const PASSES = 2;
+
 function junctionFronts(g: LineGraph, junctions: Junction[], laneOffsetTravel: (e: GraphEdge, r: string, forward: boolean) => number, spacing: number, routeIndex: Map<string, number>, routeCount: number): {need: Float64Array; change: Float64Array; continues: Uint8Array} {
     const need = new Float64Array(2 * g.edges.length);
     const change = new Float64Array(2 * g.edges.length);
     const continues = new Uint8Array(2 * g.edges.length * routeCount);
-    const markContinues = (p: JunctionPort, route: string) => {
-        continues[(2 * p.edge + (p.end === 'a' ? 0 : 1)) * routeCount + routeIndex.get(route)!] = 1;
+    const markContinues = (p: JunctionPort, route: string, passes: boolean) => {
+        continues[(2 * p.edge + (p.end === 'a' ? 0 : 1)) * routeCount + routeIndex.get(route)!] |= passes ? 1 | PASSES : 1;
     };
     for (const j of junctions) {
         const ports = j.ports;
@@ -1670,12 +1953,12 @@ function junctionFronts(g: LineGraph, junctions: Junction[], laneOffsetTravel: (
         for (const t of j.transitions) {
             active[t.u] = 1;
             active[t.v] = 1;
-            markContinues(ports[t.u], t.route);
-            markContinues(ports[t.v], t.route);
+            markContinues(ports[t.u], t.route, true);
+            markContinues(ports[t.v], t.route, true);
         }
         for (const t of j.tails) {
             active[t.port] = 1;
-            markContinues(ports[t.port], t.route);
+            markContinues(ports[t.port], t.route, false);
         }
         for (let i = 0; i < ports.length; i++) {
             if (!active[i]) continue;

@@ -27,9 +27,9 @@ const WEAVE_COST = 1e6;
  * less than one lane end drawn over a route. It is not a simple fraction of a lane end, so the
  * two seldom tie.
  */
-const FORK_COST = 0.4;
+export const FORK_COST = 0.4;
 /** Two branches whose bends differ by less than this, as a dot product, have no turn to prefer. */
-const SAME_BEND = 1e-6;
+export const SAME_BEND = 1e-6;
 /**
  * Small enough to decide only between orders that are otherwise equal: sixteen routes moved all
  * the way cost less than a lane end at a hundredth of its weight.
@@ -42,7 +42,7 @@ const COST_EPSILON = 1e-7;
  * often has a vertex a few meters from a junction, and that first stub can point tens of degrees
  * off the way the leg leaves.
  */
-const BEND_WINDOW = 24 / (512 * 2 ** 16);
+export const BEND_WINDOW = 24 / (512 * 2 ** 16);
 /**
  * A lane end counts by how much of the zoom range its edge is long enough to be drawn as an edge:
  * this many pixels, from the lowest of these zooms to the highest. An edge shorter than that at a
@@ -64,7 +64,7 @@ interface Weave {
 /** What it costs to draw `under` above `over`. */
 type PairCosts = Map<string, Map<string, number>>;
 
-interface Terms {
+export interface Terms {
     weaves: Weave[];
     pairs: PairCosts;
     /** Bottom first: the order with nothing else to decide it, and the one ties are broken toward. */
@@ -75,18 +75,29 @@ const cache = new WeakMap<LineGraph, {signature: string; order: string[]}>();
 
 /**
  * The drawing order of the graph's routes, bottom first. The same for a graph and its lane
- * orders whatever the zoom; the caller owns the array.
+ * orders whatever the zoom; the caller owns the array. `signature` is `graphSignature(g)`, for a
+ * caller that has just read it.
  */
-export function stackingOrder(g: LineGraph): string[] {
-    // The lane orders decide which routes cross, so a re-order makes the answer stale. So does a
-    // route added to the graph's list or taken off it.
-    const signature = JSON.stringify([[...g.routes.keys()], g.edges.map((e) => (e.order.length > 1 ? e.order : 0))]);
+export function stackingOrder(g: LineGraph, signature = graphSignature(g)): string[] {
     let known = cache.get(g);
     if (!known || known.signature !== signature) {
         known = {signature, order: solve(collect(g))};
         cache.set(g, known);
     }
     return known.order.slice();
+}
+
+/**
+ * What an order worked out from the graph depends on. The lane orders decide which routes cross,
+ * so a re-order makes the answer stale. So does a route added to the graph's list or taken off it.
+ */
+export function graphSignature(g: LineGraph): string {
+    return JSON.stringify([[...g.routes.keys()], g.edges.map((e) => (e.order.length > 1 ? e.order : 0))]);
+}
+
+/** The cheapest order of `terms.tie` by its weaves and pair costs, bottom first (see `tiers.ts`). */
+export function orderOf(terms: Terms): string[] {
+    return solve(terms);
 }
 
 function addPair(pairs: PairCosts, under: string, over: string, cost: number): void {

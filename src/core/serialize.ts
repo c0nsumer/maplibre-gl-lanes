@@ -60,6 +60,13 @@ export interface PathTransfer {
     /** Connectors: the edges arrived on and left on; -1 on a lane. */
     betweenU: Int32Array;
     betweenV: Int32Array;
+    /** The tier each path is drawn in. */
+    tier: Uint16Array;
+    /** Per path, `liftStart` then `liftEnd`: the tier, 0 for none, and the length. */
+    liftTier: Uint16Array;
+    liftLength: Float64Array;
+    /** Per path, `trimStart` then `trimEnd`, two sides each. */
+    liftTrim: Float32Array;
 }
 
 export function packPaths(paths: LanePath[]): PathTransfer {
@@ -85,6 +92,10 @@ export function packPaths(paths: LanePath[]): PathTransfer {
         node: new Int32Array(n),
         betweenU: new Int32Array(n),
         betweenV: new Int32Array(n),
+        tier: new Uint16Array(n),
+        liftTier: new Uint16Array(2 * n),
+        liftLength: new Float64Array(2 * n),
+        liftTrim: new Float32Array(4 * n),
     };
     const routeIndex = new Map<string, number>();
     // Interned by identity, which the layout already shares between paths.
@@ -115,6 +126,17 @@ export function packPaths(paths: LanePath[]): PathTransfer {
         t.node[i] = p.node ?? -1;
         t.betweenU[i] = p.between ? p.between[0] : -1;
         t.betweenV[i] = p.between ? p.between[1] : -1;
+        t.tier[i] = p.tier ?? 0;
+        if (p.liftStart) {
+            t.liftTier[2 * i] = p.liftStart[0];
+            t.liftLength[2 * i] = p.liftStart[1];
+        }
+        if (p.liftEnd) {
+            t.liftTier[2 * i + 1] = p.liftEnd[0];
+            t.liftLength[2 * i + 1] = p.liftEnd[1];
+        }
+        if (p.trimStart) t.liftTrim.set(p.trimStart, 4 * i);
+        if (p.trimEnd) t.liftTrim.set(p.trimEnd, 4 * i + 2);
     }
     return t;
 }
@@ -142,11 +164,16 @@ export function unpackPaths(t: PathTransfer): LanePath[] {
             node: t.node[i] >= 0 ? t.node[i] : undefined,
             between: t.betweenU[i] >= 0 ? [t.betweenU[i], t.betweenV[i]] : undefined,
         };
+        if (t.tier[i] > 0) paths[i].tier = t.tier[i];
+        if (t.liftTier[2 * i] > 0) paths[i].liftStart = [t.liftTier[2 * i], t.liftLength[2 * i]];
+        if (t.liftTier[2 * i + 1] > 0) paths[i].liftEnd = [t.liftTier[2 * i + 1], t.liftLength[2 * i + 1]];
+        if (t.liftTrim[4 * i] > 0 || t.liftTrim[4 * i + 1] > 0) paths[i].trimStart = [t.liftTrim[4 * i], t.liftTrim[4 * i + 1]];
+        if (t.liftTrim[4 * i + 2] > 0 || t.liftTrim[4 * i + 3] > 0) paths[i].trimEnd = [t.liftTrim[4 * i + 2], t.liftTrim[4 * i + 3]];
     }
     return paths;
 }
 
 export function pathTransferables(t: PathTransfer): ArrayBuffer[] {
     return [t.coords.buffer, t.anchors.buffer, t.offsets.buffer, t.route.buffer, t.look.buffer,
-        t.kind.buffer, t.travel.buffer, t.startDistance.buffer, t.edge.buffer, t.node.buffer, t.betweenU.buffer, t.betweenV.buffer] as ArrayBuffer[];
+        t.kind.buffer, t.travel.buffer, t.startDistance.buffer, t.edge.buffer, t.node.buffer, t.betweenU.buffer, t.betweenV.buffer, t.tier.buffer, t.liftTier.buffer, t.liftLength.buffer, t.liftTrim.buffer] as ArrayBuffer[];
 }

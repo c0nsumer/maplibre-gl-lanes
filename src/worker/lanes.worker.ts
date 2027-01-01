@@ -78,6 +78,7 @@ export interface LayoutResponse {
     indexCount: number;
     groups: [number, number][];
     groupRoutes: string[];
+    groupTiers: number[];
     groupLooks: LaneLook[];
     groupDots: [number, number][];
     groupPieces: Piece[][];
@@ -231,6 +232,7 @@ export function handleLayoutRequest(req: LayoutRequest): LayoutResponse {
         indexCount: mesh.indexCount,
         groups: mesh.groups,
         groupRoutes: mesh.groupRoutes,
+        groupTiers: mesh.groupTiers,
         groupLooks: mesh.groupLooks,
         groupDots: mesh.groupDots,
         groupPieces: mesh.groupPieces,
@@ -243,7 +245,7 @@ export function handleLayoutRequest(req: LayoutRequest): LayoutResponse {
 
 const EMPTY_MESH = {
     vertices: new Float32Array(0), colors: new Uint8Array(0), indices: new Uint32Array(0),
-    vertexCount: 0, indexCount: 0, groups: [] as [number, number][], groupRoutes: [] as string[],
+    vertexCount: 0, indexCount: 0, groups: [] as [number, number][], groupRoutes: [] as string[], groupTiers: [] as number[],
     groupLooks: [] as LaneLook[], groupDots: [] as [number, number][],
     groupPieces: [] as Piece[][], groupDotPieces: [] as Piece[][],
 };
@@ -255,7 +257,7 @@ function emptyLayout(req: LayoutRequest): LayoutResponse {
         stats: {edges: 0, edgesBuilt: 0, edgesMerged: 0, nodes: 0, vertices: 0, ms: 0},
         paths: packPaths([]),
         vertices: new Float32Array(0), colors: new Uint8Array(0), indices: new Uint32Array(0),
-        vertexCount: 0, indexCount: 0, groups: [], groupRoutes: [], groupLooks: [], groupDots: [], groupPieces: [], groupDotPieces: [],
+        vertexCount: 0, indexCount: 0, groups: [], groupRoutes: [], groupTiers: [], groupLooks: [], groupDots: [], groupPieces: [], groupDotPieces: [],
         layoutMs: 0, meshMs: 0,
     };
 }

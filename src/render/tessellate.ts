@@ -6,7 +6,7 @@
  * fragment shader to cut the dashes by (see `END_STEP`).
  */
 
-import type {LaneLook, LanePath} from '../core/layout.js';
+import {liftable, type LaneLook, type LanePath} from '../core/layout.js';
 import type {Polyline, Vec} from '../core/geometry.js';
 
 export interface Mesh {
@@ -25,8 +25,16 @@ export interface Mesh {
     indexCount: number;
     /** Index ranges per draw pass, in drawing order: [firstIndex, count]. */
     groups: [number, number][];
-    /** Route id of each group. A route's groups are always next to each other. */
+    /**
+     * Route id of each group. Within a tier, a route's groups are next to each other, in the
+     * drawing order of the routes.
+     */
     groupRoutes: string[];
+    /**
+     * The tier of each group, rising (see `LanePath.tier`): a tier is drawn before the next, each
+     * route of it in a pass of its own, casings and then fills.
+     */
+    groupTiers: number[];
     groupLooks: LaneLook[];
     /** Per group, the index range of its dot quads, [start, 0] where it has none. */
     groupDots: [number, number][];
@@ -71,7 +79,11 @@ export function splitRanges(group: [number, number], pieces: Piece[], bright: Re
 
 const MITER_LIMIT = 2;
 const DEG_PER_TRIANGLE = 15;
-export const FLOATS_PER_VERTEX = 9;
+/**
+ * Anchor, delta, extrude and normal as two floats each, then the distance along, then the trim:
+ * how far, in px, this vertex stands in from where its extrusion would put it (see `Trim`).
+ */
+export const FLOATS_PER_VERTEX = 10;
 /**
  * Near an end of a piece of a look with open gaps, the vertices carry their place in the piece
  * where a unit normal would be: nx is the place across the lane, -1 to 1, and ny is a code,
@@ -210,7 +222,7 @@ class MeshBuilder {
         i.set(this.i);
         this.i = i;
     }
-    vertex(ax: number, ay: number, dx: number, dy: number, ex: number, ey: number, nx: number, ny: number, s: number, color: Uint8Array): number {
+    vertex(ax: number, ay: number, dx: number, dy: number, ex: number, ey: number, nx: number, ny: number, s: number, color: Uint8Array, trim = 0): number {
         if ((this.nv + 1) * FLOATS_PER_VERTEX > this.v.length) this.growV();
         const o = this.nv * FLOATS_PER_VERTEX;
         this.v[o] = ax;
@@ -222,6 +234,7 @@ class MeshBuilder {
         this.v[o + 6] = nx;
         this.v[o + 7] = ny;
         this.v[o + 8] = s;
+        this.v[o + 9] = trim;
         // Four stores beat a typed-array `set` call for a color this short.
         const co = this.nv * 4;
         this.c[co] = color[0];
@@ -327,6 +340,12 @@ interface Chunk {
     back: number;
     /** The lane and casing widths its coded ends were built for: a start inside an end reaches by them. */
     sizes: string;
+    /** The cuts it was built with, and for a part of a lane, which stretch and trim. */
+    cutStart: Cut | null;
+    cutEnd: Cut | null;
+    from: number;
+    to: number;
+    trim: Trim | null;
 }
 
 /**
@@ -337,13 +356,27 @@ interface Chunk {
 export class TessellateCache {
     /** null marks a path met once: its triangles are kept from the second build on. */
     private chunks = new WeakMap<LanePath, Chunk | null>();
+    /** The same, for a lane built in parts (see `partsOf`): one entry a part. */
+    private partChunks = new WeakMap<LanePath, (Chunk | null | undefined)[]>();
+    /** The parts themselves: they follow from the path alone. */
+    private parts = new WeakMap<LanePath, Part[] | null>();
     private out: MeshBuilder | null = null;
     private key = '';
 
     clear(): void {
         this.chunks = new WeakMap();
+        this.partChunks = new WeakMap();
+        this.parts = new WeakMap();
         this.out = null;
         this.key = '';
+    }
+
+    /** @internal */
+    partsFor(p: LanePath): Part[] | null {
+        if (!p.liftStart && !p.liftEnd) return null;
+        let parts = this.parts.get(p);
+        if (parts === undefined) this.parts.set(p, (parts = partsOf(p)));
+        return parts;
     }
 
     /** @internal */
@@ -351,6 +384,8 @@ export class TessellateCache {
         const key = `${opts.scale}|${opts.origin[0]}|${opts.origin[1]}|${opts.unitsPerMercator ?? 1}`;
         if (key !== this.key) {
             this.chunks = new WeakMap();
+            this.partChunks = new WeakMap();
+            this.parts = new WeakMap();
             this.key = key;
         }
         if (!this.out) this.out = new MeshBuilder(Math.max(64, estimate * 3), Math.max(192, estimate * 9));
@@ -359,24 +394,34 @@ export class TessellateCache {
     }
 
     /** @internal */
-    emit(b: MeshBuilder, p: LanePath, color: Uint8Array, opts: TessellateOptions, before: Vec | null = null, after: Vec | null = null, ends = 0, back = 0): void {
-        const hit = this.chunks.get(p);
-        const seams = seamKey(before, after);
+    emit(b: MeshBuilder, p: LanePath, color: Uint8Array, opts: TessellateOptions, before: Vec | null = null, after: Vec | null = null, ends = 0, back = 0, cutStart: Cut | null = null, cutEnd: Cut | null = null, part: Part | null = null): void {
+        let parts: (Chunk | null | undefined)[] | undefined;
+        if (part) {
+            parts = this.partChunks.get(p);
+            if (!parts) this.partChunks.set(p, (parts = []));
+        }
+        const hit = part ? parts![part.index] : this.chunks.get(p);
+        // The cuts and the part are compared number by number: written into the key, they were
+        // sixteen numbers turned to text for every piece of every build.
+        const seams = before || after ? seamKey(before, after) : NO_SEAMS;
         const sizes = ends ? `${opts.width}|${opts.casingWidth}` : '';
-        if (hit && hit.startDistance === p.startDistance && hit.color === p.look.color && hit.seams === seams && hit.ends === ends && (!ends || (hit.back === back && hit.sizes === sizes))) {
+        if (hit && hit.startDistance === p.startDistance && hit.color === p.look.color && hit.seams === seams && hit.ends === ends && (!ends || (hit.back === back && hit.sizes === sizes))
+            && sameNumbers(hit.cutStart, cutStart) && sameNumbers(hit.cutEnd, cutEnd) && (!part || (hit.from === part.from && hit.to === part.to && sameNumbers(hit.trim, part.trim)))) {
             appendChunk(b, hit);
             return;
         }
         const nv = b.nv;
         const ni = b.ni;
-        tessellatePath(b, p.coords, p.anchors, color, p.startDistance, opts, before, after, ends, back);
+        if (part) emitSlice(b, p, part, color, opts, cutStart, cutEnd);
+        else tessellatePath(b, p.coords, p.anchors, color, p.startDistance, opts, before, after, ends, back, cutStart, cutEnd);
         if (hit === undefined) {
-            this.chunks.set(p, null);
+            if (part) parts![part.index] = null;
+            else this.chunks.set(p, null);
             return;
         }
         const indices = new Uint32Array(b.ni - ni);
         for (let k = 0; k < indices.length; k++) indices[k] = b.i[ni + k] - nv;
-        this.chunks.set(p, {
+        const chunk: Chunk = {
             vertices: b.v.slice(nv * FLOATS_PER_VERTEX, b.nv * FLOATS_PER_VERTEX),
             colors: b.c.slice(nv * 4, b.nv * 4),
             indices,
@@ -387,8 +432,208 @@ export class TessellateCache {
             ends,
             back,
             sizes,
-        });
+            cutStart,
+            cutEnd,
+            from: part ? part.from : 0,
+            to: part ? part.to : 0,
+            trim: part ? part.trim : null,
+        };
+        if (part) parts![part.index] = chunk;
+        else this.chunks.set(p, chunk);
     }
+}
+
+/** The tier a piece is in at one of its ends. */
+function tierAtEnd(p: LanePath, atEnd: boolean): number {
+    const lift = atEnd ? p.liftEnd : p.liftStart;
+    return lift && liftable(p.look) ? lift[0] : p.tier ?? 0;
+}
+
+/** A stretch of a lane and the tier it is drawn in: from and to are px along the lane. */
+interface Part {
+    tier: number;
+    from: number;
+    to: number;
+    /** The cut it starts and ends on, where the lane goes on in another part. */
+    cutStart: Cut | null;
+    cutEnd: Cut | null;
+    trim: Trim | null;
+    /** Which part of its lane it is, from 0. */
+    index: number;
+    /** Where on the lane it starts, or null at the lane's own start, and where it ends. */
+    start: Place | null;
+    end: Place;
+}
+
+/** A point on a polyline: the index of the first coordinate of its segment, and how far into it. */
+interface Place {
+    i: number;
+    t: number;
+}
+
+/**
+ * How far the two edges of a part stand in, px: on the side of `(uy, -ux)` for a part that runs
+ * along `(ux, uy)`, on the other side, and whether that grows from nothing at the part's start
+ * to this at its end (1) or falls from this to nothing (0). See `LanePath.trimStart`.
+ */
+type Trim = [number, number, 0 | 1];
+
+/** Parts under this long, px, are not worth a cut: the lane goes whole to one side of it. */
+const MIN_PART = 0.5;
+
+/** The least distance, px, from a cut on a lane to the first vertex of the upper part (see `partsOf`). */
+const CUT_ROOM = 1.5;
+
+/**
+ * The parts of a lane with a stretch that goes up at an end (see `LanePath.liftStart`), in the
+ * lane's order, or null for a piece drawn whole. Where two parts meet the lane is cut square,
+ * and both hold the same cut (see `Cut`).
+ */
+function partsOf(p: LanePath): Part[] | null {
+    if ((!p.liftStart && !p.liftEnd) || !liftable(p.look)) return null;
+    const c = p.coords;
+    if (c.length < 4) return null;
+    // Measured once: the cuts and the ends of every part are found in it.
+    const run = [0];
+    for (let i = 2; i < c.length; i += 2) run.push(run[run.length - 1] + Math.hypot(c[i] - c[i - 2], c[i + 1] - c[i - 1]));
+    const total = run[run.length - 1];
+    // A cut leans into the upper part (see `CUT_STEP`), so it is put where that part's first
+    // vertex is `CUT_ROOM` away: nearer, the lean would fold the part's first quad over. The
+    // stretch grows to find the room, as far as `limit` px of the lane.
+    const roomy = (reach: number, limit: number): number => {
+        for (let k = 1; k < run.length; k++) {
+            const at = Math.max(reach, run[k - 1] + CUT_ROOM);
+            if (at > limit) break;
+            if (at <= run[k]) return at;
+        }
+        return reach;
+    };
+    const fromEnd = (reach: number, limit: number): number => {
+        for (let k = run.length - 1; k > 0; k--) {
+            const at = Math.max(reach, total - run[k] + CUT_ROOM);
+            if (at > limit) break;
+            if (total - at >= run[k - 1]) return at;
+        }
+        return reach;
+    };
+    let a = p.liftStart ? Math.min(p.liftStart[1], total) : 0;
+    let z = p.liftEnd ? Math.min(p.liftEnd[1], total - a) : 0;
+    if (p.liftStart && p.liftEnd && total - a - z < MIN_PART) {
+        // The two stretches meet: the one cut between them is placed for the upper of the two.
+        if (p.liftEnd[0] > p.liftStart[0]) {
+            z = fromEnd(z, total);
+            a = total - z;
+        } else {
+            a = roomy(a, total);
+            z = total - a;
+        }
+    } else {
+        if (p.liftStart) a = roomy(a, total - z);
+        if (p.liftEnd) z = fromEnd(z, total - a);
+    }
+    const base = p.tier ?? 0;
+    const spans: [number, number, number][] = [];
+    if (a >= MIN_PART) spans.push([p.liftStart![0], 0, a]);
+    if (total - z - a >= MIN_PART) spans.push([base, a >= MIN_PART ? a : 0, z >= MIN_PART ? total - z : total]);
+    if (z >= MIN_PART) spans.push([p.liftEnd![0], total - z, total]);
+    if (!spans.length) return null;
+    // Each starts where the one before it ends, and together they are the whole lane.
+    spans[0][1] = 0;
+    spans[spans.length - 1][2] = total;
+    for (let k = 1; k < spans.length; k++) spans[k][1] = spans[k - 1][2];
+    const parts: Part[] = [];
+    for (const [tier, from, to] of spans) {
+        const last = parts[parts.length - 1];
+        if (last && last.tier === tier) last.to = to;
+        else parts.push({tier, from, to, cutStart: null, cutEnd: null, trim: null, index: parts.length, start: null, end: NO_PLACE});
+    }
+    // Only a stretch that ends on the lane's own middle is trimmed: where the two stretches
+    // meet, the lane lies over its neighbors, or under them, on both sides of the cut.
+    if (parts.length > 1 && total - z - a >= MIN_PART) {
+        const s = p.trimStart, e = p.trimEnd;
+        if (s && a >= MIN_PART && (s[0] > 0 || s[1] > 0)) parts[0].trim = [s[0], s[1], 1];
+        if (e && z >= MIN_PART && (e[0] > 0 || e[1] > 0)) parts[parts.length - 1].trim = [e[0], e[1], 0];
+    }
+    for (let k = 1; k < parts.length; k++) {
+        const place = placeAt(c, run, parts[k].from);
+        const cut = cutAcross(p, place, parts[k].tier > parts[k - 1].tier);
+        parts[k - 1].cutEnd = cut;
+        parts[k - 1].end = place;
+        parts[k].cutStart = cut;
+        parts[k].start = place;
+    }
+    parts[parts.length - 1].end = placeAt(c, run, total);
+    return parts;
+}
+
+const NO_PLACE: Place = {i: 0, t: 0};
+
+/**
+ * The point `at` px along a polyline, `run` being the distance along at each of its points: in
+ * the first segment that ends past `at`, or in the last one that has a length. A line with no
+ * length holds no point, and the answer is its start.
+ */
+function placeAt(c: Polyline, run: number[], at: number): Place {
+    const n = run.length;
+    let lo = 1, hi = n;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (run[mid] > at) hi = mid;
+        else lo = mid + 1;
+    }
+    let k = lo < n ? lo : n - 1;
+    // A line may end on a repeated point: its end is the end of the segment before.
+    while (k > 1 && run[k] === run[k - 1]) k--;
+    const i = k * 2 - 2;
+    const l = Math.hypot(c[i + 2] - c[i], c[i + 3] - c[i + 1]);
+    return l > 0 ? {i, t: Math.max(0, Math.min(1, (at - run[k - 1]) / l))} : NO_PLACE;
+}
+
+/** The square cut of a lane at a place on it, leaning forward where the part after it is the upper one. */
+function cutAcross(p: LanePath, place: Place, forward: boolean): Cut {
+    const c = p.coords, a = p.anchors;
+    const {i, t} = place;
+    const dx = c[i + 2] - c[i], dy = c[i + 3] - c[i + 1];
+    const l = Math.hypot(dx, dy) || 1;
+    const ux = dx / l, uy = dy / l;
+    const lean = forward ? CUT_STEP : -CUT_STEP;
+    return [uy, -ux, uy, -ux, lean * ux, lean * uy, a[i] + (a[i + 2] - a[i]) * t, a[i + 1] + (a[i + 3] - a[i + 1]) * t];
+}
+
+/** Builds one part of a lane: its stretch of the line, with the point at each end that a cut needs. */
+function emitSlice(b: MeshBuilder, p: LanePath, part: Part, color: Uint8Array, opts: TessellateOptions, cutStart: Cut | null, cutEnd: Cut | null): void {
+    const c = p.coords, a = p.anchors;
+    const s = part.start, e = part.end;
+    // The lane's points from the segment the part starts in to the one it ends in, with the
+    // first and the last moved to the part's own ends.
+    const from = s ? s.i : 0;
+    const whole = e.i >= from;
+    const coords = whole ? c.slice(from, e.i + 4) : [0, 0, 0, 0], anchors = whole ? a.slice(from, e.i + 4) : [0, 0, 0, 0];
+    const move = (at: number, i: number, t: number) => {
+        coords[at] = c[i] + (c[i + 2] - c[i]) * t;
+        coords[at + 1] = c[i + 1] + (c[i + 3] - c[i + 1]) * t;
+        anchors[at] = a[i] + (a[i + 2] - a[i]) * t;
+        anchors[at + 1] = a[i + 1] + (a[i + 3] - a[i + 1]) * t;
+    };
+    if (s) {
+        move(0, s.i, s.t);
+    } else if (!whole) {
+        coords[0] = c[0];
+        coords[1] = c[1];
+        anchors[0] = a[0];
+        anchors[1] = a[1];
+    }
+    // The lane's own last point as it is: a piece that joins there holds the same numbers.
+    if (!(e.t > 1 - 1e-9)) {
+        move(coords.length - 2, e.i, e.t);
+    } else if (!whole) {
+        coords[2] = c[e.i + 2];
+        coords[3] = c[e.i + 3];
+        anchors[2] = a[e.i + 2];
+        anchors[3] = a[e.i + 3];
+    }
+    // The distance along runs on from the lane's start, so a pattern laid over the fill does too.
+    tessellatePath(b, coords, anchors, color, p.startDistance, opts, null, null, 0, 0, cutStart, cutEnd, part.from, part.trim);
 }
 
 function appendChunk(b: MeshBuilder, chunk: Chunk): void {
@@ -432,30 +677,63 @@ export function tessellate(paths: LanePath[], opts: TessellateOptions): Mesh {
     const groupDots: [number, number][] = [];
     const groupPieces: Piece[][] = [];
     const groupDotPieces: Piece[][] = [];
-    // A group per look, since the dash is a uniform; a route's groups stay
-    // adjacent so all its casings can draw before any fill.
+    const groupTiers: number[] = [];
+    // A group per look, since the dash is a uniform; within a tier a route's groups stay
+    // adjacent, in the drawing order.
     const byRoute = new Map<string, Map<LaneLook, LanePath[]>>();
+    const tierSet = new Set<number>();
+    /** The lanes built in parts. */
+    const split = new Map<LanePath, Part[]>();
     for (const p of paths) {
         let byLook = byRoute.get(p.route);
         if (!byLook) byRoute.set(p.route, (byLook = new Map()));
         let l = byLook.get(p.look);
         if (!l) byLook.set(p.look, (l = []));
         l.push(p);
+        tierSet.add(p.tier ?? 0);
+        const parts = cache ? cache.partsFor(p) : partsOf(p);
+        if (parts) {
+            split.set(p, parts);
+            for (const part of parts) tierSet.add(part.tier);
+        }
     }
+    const tiers = [...tierSet].sort((x, y) => x - y);
+    const cuts = tiers.length > 1 ? tierCuts(paths) : null;
     const order = opts.drawOrder ?? [...byRoute.keys()];
+    const back = endBack(opts.width, opts.casingWidth);
+    // What each piece is built with, worked out over all the pieces of its route's look: the
+    // dashes of a route run on from tier to tier, so their ends are settled before the pieces
+    // are dealt out to their tiers.
+    // `byTier`: which of the list each tier holds a piece or a part of, so a tier reads its own
+    // pieces and not every piece of the map.
+    interface Planned {
+        look: LaneLook; color: Uint8Array; list: LanePath[]; before: (Vec | null)[]; after: (Vec | null)[]; ends: number[];
+        parts: (Part[] | undefined)[]; cuts: ([Cut | null, Cut | null] | undefined)[]; byTier: Map<number, number[]>;
+    }
+    const planned = new Map<string, Planned[]>();
     for (const rid of order) {
         const byLook = byRoute.get(rid);
-        if (!byLook) continue;
+        if (!byLook || planned.has(rid)) continue;
+        const plans: Planned[] = [];
+        planned.set(rid, plans);
         for (const [look, list] of byLook) {
-            const start = b.ni;
             let c = colorCache.get(look.color);
             if (!c) colorCache.set(look.color, (c = parseColor(look.color)));
-            const pieces: Piece[] = [];
-            const back = endBack(opts.width, opts.casingWidth);
             const rules = cutsDashes(look) ? endRules(list, look, opts.width, opts.casingWidth, back) : null;
+            const plan: Planned = {look, color: c, list, before: [], after: [], ends: [], parts: [], cuts: [], byTier: new Map()};
+            const inTier = (tier: number, k: number) => {
+                const ks = plan.byTier.get(tier);
+                if (!ks) plan.byTier.set(tier, [k]);
+                else if (ks[ks.length - 1] !== k) ks.push(k);
+            };
             for (let k = 0; k < list.length; k++) {
                 const p = list[k];
-                const from = b.ni;
+                let cut = cuts?.get(p);
+                const parts = split.get(p);
+                plan.parts.push(parts);
+                plan.cuts.push(cut);
+                if (parts) for (const part of parts) inTier(part.tier, k);
+                else inTier(p.tier ?? 0, k);
                 const before = k > 0 ? seamDirection(list[k - 1], p, true) : null;
                 const after = k + 1 < list.length ? seamDirection(p, list[k + 1], false) : null;
                 // A seam is joined as a vertex inside a path is, with no cap. Where the pattern
@@ -463,27 +741,70 @@ export function tessellate(paths: LanePath[], opts: TessellateOptions): Mesh {
                 // leaves a dash out, and this one must leave it out too.
                 // So must an end the pattern starts inside, or before (see `forkStarts`).
                 const seam = (e: number) => rules!.forced[e] || ((rules!.codes[e] % END_OUT) - 1) % 4 === END_JOIN ? rules!.codes[e] : 0;
-                const ends = !rules ? 0 : (before ? seam(k * 2) : rules.codes[k * 2]) * ENDS_SHIFT + (after ? seam(k * 2 + 1) : rules.codes[k * 2 + 1]);
-                if (cache) cache.emit(b, p, c, opts, before, after, ends, back);
-                else tessellatePath(b, p.coords, p.anchors, c, p.startDistance, opts, before, after, ends, back);
-                addPiece(pieces, from, b.ni - from, p.edge);
-            }
-            if (b.ni > start) {
-                groups.push([start, b.ni - start]);
-                groupRoutes.push(rid);
-                groupLooks.push(look);
-                groupPieces.push(pieces);
-                const dots = b.ni;
-                const dotPieces: Piece[] = [];
-                if (opts.width && look.dash && look.dash[0] === 0 && look.dash[1] > 0) {
-                    for (const p of list) {
-                        const from = b.ni;
-                        dotsOnPath(b, p.coords, p.anchors, c, p.startDistance, look.dash[1] * opts.width, opts);
-                        addPiece(dotPieces, from, b.ni - from, p.edge);
-                    }
+                // An end the pattern stops at keeps its cap, and so its dash's own end and
+                // casing: a cut there would leave the dash chopped off flat.
+                if (cut && rules) {
+                    const stops = (e: number) => rules!.codes[e] !== 0 && seam(e) === 0;
+                    const s0 = !!cut[0] && !before && stops(k * 2), s1 = !!cut[1] && !after && stops(k * 2 + 1);
+                    if (s0 || s1) cut = [s0 ? null : cut[0], s1 ? null : cut[1]];
+                    plan.cuts[plan.cuts.length - 1] = cut;
                 }
-                groupDots.push([dots, b.ni - dots]);
-                groupDotPieces.push(dotPieces);
+                plan.before.push(before);
+                plan.after.push(after);
+                plan.ends.push(!rules ? 0 : (before || cut?.[0] ? seam(k * 2) : rules.codes[k * 2]) * ENDS_SHIFT + (after || cut?.[1] ? seam(k * 2 + 1) : rules.codes[k * 2 + 1]));
+            }
+            plans.push(plan);
+        }
+    }
+    for (const tier of tiers) {
+        for (const rid of order) {
+            for (const plan of planned.get(rid) ?? []) {
+                const {look, color: c, list} = plan;
+                const held = plan.byTier.get(tier);
+                if (!held) continue;
+                const start = b.ni;
+                const pieces: Piece[] = [];
+                for (const k of held) {
+                    const p = list[k];
+                    const parts = plan.parts[k];
+                    const from = b.ni;
+                    const cut = plan.cuts[k];
+                    if (parts) {
+                        for (let q = 0; q < parts.length; q++) {
+                            const part = parts[q];
+                            if (part.tier !== tier) continue;
+                            // The lane's own ends are cut as any piece's are, where a piece of another tier joins.
+                            const cutStart = q === 0 ? cut?.[0] ?? null : part.cutStart;
+                            const cutEnd = q === parts.length - 1 ? cut?.[1] ?? null : part.cutEnd;
+                            if (cache) cache.emit(b, p, c, opts, null, null, 0, 0, cutStart, cutEnd, part);
+                            else emitSlice(b, p, part, c, opts, cutStart, cutEnd);
+                        }
+                    } else if (cache) {
+                        cache.emit(b, p, c, opts, plan.before[k], plan.after[k], plan.ends[k], back, cut?.[0] ?? null, cut?.[1] ?? null);
+                    } else {
+                        tessellatePath(b, p.coords, p.anchors, c, p.startDistance, opts, plan.before[k], plan.after[k], plan.ends[k], back, cut?.[0] ?? null, cut?.[1] ?? null);
+                    }
+                    if (b.ni > from) addPiece(pieces, from, b.ni - from, p.edge);
+                }
+                if (b.ni > start) {
+                    groups.push([start, b.ni - start]);
+                    groupRoutes.push(rid);
+                    groupLooks.push(look);
+                    groupTiers.push(tier);
+                    groupPieces.push(pieces);
+                    const dots = b.ni;
+                    const dotPieces: Piece[] = [];
+                    if (opts.width && look.dash && look.dash[0] === 0 && look.dash[1] > 0) {
+                        for (const p of list) {
+                            if ((p.tier ?? 0) !== tier) continue;
+                            const from = b.ni;
+                            dotsOnPath(b, p.coords, p.anchors, c, p.startDistance, look.dash[1] * opts.width, opts);
+                            addPiece(dotPieces, from, b.ni - from, p.edge);
+                        }
+                    }
+                    groupDots.push([dots, b.ni - dots]);
+                    groupDotPieces.push(dotPieces);
+                }
             }
         }
     }
@@ -495,6 +816,7 @@ export function tessellate(paths: LanePath[], opts: TessellateOptions): Mesh {
         indexCount: b.ni,
         groups,
         groupRoutes,
+        groupTiers,
         groupLooks,
         groupDots,
         groupPieces,
@@ -546,6 +868,162 @@ function dotsOnPath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color: Ui
 
 function seamKey(before: Vec | null, after: Vec | null): string {
     return `${before ? before.join() : ''}|${after ? after.join() : ''}`;
+}
+
+/** `seamKey` of a piece with no seam. */
+const NO_SEAMS = '|';
+
+/** Whether two cuts, or two trims, hold the same numbers, or are both none. */
+function sameNumbers(a: readonly number[] | null, b: readonly number[] | null): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
+    return true;
+}
+
+/**
+ * The cut an end of a piece is drawn with, where the route goes on in another tier: the join
+ * of the two pieces as a vertex inside one path would have it, as the vector from the cut
+ * point to its corner on the piece's left, the unit normal along it, the step (see `CUT_STEP`)
+ * and the anchor of the cut point, in px. Every piece at the joint holds the same numbers, the
+ * first two vectors with its own sign, so the two corners of the cut are the same vertices in
+ * each and the pieces tile: no pixel of the cut is drawn by two of them or by none. A round cap
+ * would reach back over the piece in the lower tier, and the casing of the upper piece's cap
+ * would be drawn across the lower piece's fill.
+ */
+type Cut = [number, number, number, number, number, number, number, number];
+
+/**
+ * How far a cut leans into the piece of the upper tier, as a share of what is drawn's half
+ * width. A casing is wider than its fill, so its cut lies further in than the fill's: the upper
+ * piece's casing starts under that piece's own fill, by this share of the casing's width. On
+ * one line, the two would end on edges the rasterizer does not hold equal, and a pixel of the
+ * upper casing left bare by its fill is a dark hairline across the lower piece.
+ */
+const CUT_STEP = 0.1;
+
+/** The unit direction a piece leaves by at an end, out through that end, read past repeated points. */
+function outwardAt(c: Polyline, atEnd: boolean): Vec | null {
+    const n = c.length;
+    if (n < 4) return null;
+    if (atEnd) {
+        let i = n - 4;
+        while (i > 0 && Math.abs(c[i] - c[n - 2]) < 1e-6 && Math.abs(c[i + 1] - c[n - 1]) < 1e-6) i -= 2;
+        const dx = c[n - 2] - c[i], dy = c[n - 1] - c[i + 1], l = Math.hypot(dx, dy);
+        return l < 1e-6 ? null : [dx / l, dy / l];
+    }
+    let j = 2;
+    while (j + 2 < n && Math.abs(c[j] - c[0]) < 1e-6 && Math.abs(c[j + 1] - c[1]) < 1e-6) j += 2;
+    const dx = c[0] - c[j], dy = c[1] - c[j + 1], l = Math.hypot(dx, dy);
+    return l < 1e-6 ? null : [dx / l, dy / l];
+}
+
+/**
+ * A piece is cut where it runs within this of the way through its joint, as a dot product: one
+ * that leaves to the side keeps its cap, as a cut would shear it.
+ */
+const CUT_STRAIGHT = 0.5;
+
+/**
+ * The cuts of the pieces that meet a piece of the same route in another tier, at a point both
+ * hold exactly (the layout snaps a connector's ends to its lanes'). The cut is the miter between
+ * the piece in the lowest tier there and the first piece of another tier, and takes the lowest
+ * piece's anchor: a lane's cut end is anchored at its node and a connector's need not be, and
+ * between two builds two anchors would draw the one point apart. A turn too sharp to miter
+ * keeps its caps.
+ */
+export function tierCuts(paths: LanePath[]): Map<LanePath, [Cut | null, Cut | null]> | null {
+    // A lane that is in tier 0 but for a stretch at an end counts: that end may meet a piece
+    // of tier 0, where the route ends inside a merged junction.
+    const lifted = new Set<string>();
+    for (const p of paths) if ((p.tier ?? 0) > 0 || tierAtEnd(p, false) > 0 || tierAtEnd(p, true) > 0) lifted.add(p.route);
+    if (!lifted.size) return null;
+    // An end is the piece and whether it is its last point; `y` and `done` are for the grouping.
+    interface End {p: LanePath; atEnd: boolean; y: number; done: boolean}
+    const tierOf = (e: End) => tierAtEnd(e.p, e.atEnd);
+    // Piece ends by the x of their exact point. The few that share one are told apart after, by
+    // route and y: a map for each of the three cost more than the cuts they found.
+    // Only where an end above tier 0 lies can two tiers meet, and most ends are not near one.
+    const ends = new Map<number, End[]>();
+    for (const p of paths) {
+        if (!lifted.has(p.route) || p.coords.length < 4) continue;
+        const c = p.coords;
+        if (tierAtEnd(p, false) > 0 && !ends.has(c[0])) ends.set(c[0], []);
+        if (tierAtEnd(p, true) > 0 && !ends.has(c[c.length - 2])) ends.set(c[c.length - 2], []);
+    }
+    for (const p of paths) {
+        if (!lifted.has(p.route) || p.coords.length < 4) continue;
+        const c = p.coords, n = c.length;
+        for (let at = 0; at < 2; at++) {
+            const list = ends.get(at ? c[n - 2] : c[0]);
+            if (list) list.push({p, atEnd: at === 1, y: at ? c[n - 1] : c[1], done: false});
+        }
+    }
+    const cuts = new Map<LanePath, [Cut | null, Cut | null]>();
+    const cutAt = (list: End[]) => {
+        let low = list[0], mixed = false;
+        for (const e of list) {
+            if (tierOf(e) !== tierOf(list[0])) mixed = true;
+            if (tierOf(e) < tierOf(low)) low = e;
+        }
+        if (!mixed) return;
+        const arrive = outwardAt(low.p.coords, low.atEnd);
+        if (!arrive) return;
+        // The way through the joint, out of the lowest piece and into the piece of another tier
+        // that goes on straightest from it: at a fork, whichever came first could be the branch
+        // that turns too sharply to miter, and the straight one would keep its cap for it.
+        const nPrevX = arrive[1], nPrevY = -arrive[0];
+        let jx = 0, jy = 0, cosHalf = 0;
+        for (const e of list) {
+            if (tierOf(e) === tierOf(low)) continue;
+            const away = outwardAt(e.p.coords, e.atEnd);
+            if (!away) continue;
+            const nNextX = -away[1], nNextY = away[0];
+            const x = nPrevX + nNextX, y = nPrevY + nNextY;
+            const l = Math.hypot(x, y);
+            if (l < 1e-9) continue;
+            const cos = (x * nNextX + y * nNextY) / l;
+            if (cos > cosHalf) {
+                cosHalf = cos;
+                jx = x / l;
+                jy = y / l;
+            }
+        }
+        if (!(cosHalf > 1e-6) || 1 / cosHalf > MITER_LIMIT) return;
+        const miter = 1 / cosHalf;
+        // The through direction: its left normal is the join.
+        const tx = -jy, ty = jx;
+        const a = low.p.anchors, an = a.length;
+        const ax = low.atEnd ? a[an - 2] : a[0], ay = low.atEnd ? a[an - 1] : a[1];
+        for (const e of list) {
+            const own = outwardAt(e.p.coords, e.atEnd);
+            if (!own) continue;
+            // The piece's direction of travel at the joint, against the way through it.
+            const along = (e.atEnd ? 1 : -1) * (own[0] * tx + own[1] * ty);
+            if (Math.abs(along) < CUT_STRAIGHT) continue;
+            const sign = along > 0 ? 1 : -1;
+            let pair = cuts.get(e.p);
+            if (!pair) cuts.set(e.p, (pair = [null, null]));
+            pair[e.atEnd ? 1 : 0] = [sign * jx * miter, sign * jy * miter, sign * jx, sign * jy, CUT_STEP * tx, CUT_STEP * ty, ax, ay];
+        }
+    };
+    for (const shared of ends.values()) {
+        if (shared.length < 2) continue;
+        for (const first of shared) {
+            if (first.done) continue;
+            // The ends at this one's point, of its route, in the order the pieces came: nearly
+            // always all that share the x.
+            let list = shared;
+            for (const e of shared) {
+                if (e.y === first.y && e.p.route === first.p.route) continue;
+                list = shared.filter((o) => o.y === first.y && o.p.route === first.p.route);
+                break;
+            }
+            for (const e of list) e.done = true;
+            if (list.length > 1) cutAt(list);
+        }
+    }
+    return cuts;
 }
 
 /**
@@ -1016,7 +1494,7 @@ function seamDirection(p: LanePath, q: LanePath, last: boolean): Vec | null {
  * `seamDirection`); without one, that end gets a round cap, or with `ends` the cap and the
  * codes of a look with open gaps (see `END_STEP`).
  */
-function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color: Uint8Array, startDistance: number, opts: TessellateOptions, before: Vec | null = null, after: Vec | null = null, ends = 0, back = 0): void {
+function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color: Uint8Array, startDistance: number, opts: TessellateOptions, before: Vec | null = null, after: Vec | null = null, ends = 0, back = 0, cutStart: Cut | null = null, cutEnd: Cut | null = null, alongStart = 0, trim: Trim | null = null): void {
     const pts: number[] = [];
     const anc: number[] = [];
     for (let i = 0; i < px.length; i += 2) {
@@ -1026,6 +1504,15 @@ function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color
         anc.push(anchorsPx[i], anchorsPx[i + 1]);
     }
     if (pts.length < 4) return;
+    // A cut end takes the anchor every piece at its joint shares (see `Cut`).
+    if (cutStart) {
+        anc[0] = cutStart[6];
+        anc[1] = cutStart[7];
+    }
+    if (cutEnd) {
+        anc[anc.length - 2] = cutEnd[6];
+        anc[anc.length - 1] = cutEnd[7];
+    }
     const endStart = Math.floor(ends / ENDS_SHIFT), endEnd = ends % ENDS_SHIFT;
     // The whole number of each end's code, and what the place across the lane carries.
     const codeStart = endStart % END_OUT, codeEnd = endEnd % END_OUT;
@@ -1058,7 +1545,8 @@ function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color
     // A negative startDistance means the route travels this piece backward.
     const along = new Float64Array(n);
     for (let i = 1; i < n; i++) along[i] = along[i - 1] + Math.hypot(pts[i * 2] - pts[i * 2 - 2], pts[i * 2 + 1] - pts[i * 2 - 1]);
-    const S = (i: number) => (startDistance < 0 ? -startDistance - along[i] : startDistance + along[i]);
+    // `alongStart`: how far along its lane a part begins (see `emitSlice`).
+    const S = (i: number) => (startDistance < 0 ? -startDistance - alongStart - along[i] : startDistance + alongStart + along[i]);
 
     // Which end each segment tells its fragments about: 0 none, 1 the start, 2 the end. Whole
     // segments, as they are, so no vertex is added to the line and no join changes shape.
@@ -1082,14 +1570,39 @@ function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color
 
     let lastL = -1;
     let lastR = -1;
+    const trimmed = !!trim && total > 0;
+    // The two corners of the ribbon at a vertex. Every vertex of every piece comes through here,
+    // so the cut, which few have, is `cutPair` and not three more arguments of this.
     const pair = (i: number, ex: number, ey: number, nx: number, ny: number, connect: boolean, seg: number) => {
+        let tl = 0, tr = 0;
+        if (trimmed) {
+            const share = trim![2] ? along[i] / total : 1 - along[i] / total;
+            tl = trim![0] * share;
+            tr = trim![1] * share;
+        }
         const code = told(seg, i);
         // A coded vertex gives the distance along of its end, not its own: one value over the
         // whole run, which the shader can compare with the pattern without a pixel disagreeing.
         const ax = AX(i), ay = AY(i), dx = DX(i), dy = DY(i), s = code ? S(tell[seg] === 1 ? 0 : n - 1) : S(i);
         const side = code ? (tell[seg] === 1 ? sideStart : sideEnd) : 0;
-        const l = code ? b.vertex(ax, ay, dx, dy, ex, ey, side + 1, code, s, color) : b.vertex(ax, ay, dx, dy, ex, ey, nx, ny, s, color);
-        const r = code ? b.vertex(ax, ay, dx, dy, -ex, -ey, side - 1, code, s, color) : b.vertex(ax, ay, dx, dy, -ex, -ey, -nx, -ny, s, color);
+        const l = code ? b.vertex(ax, ay, dx, dy, ex, ey, side + 1, code, s, color, tl) : b.vertex(ax, ay, dx, dy, ex, ey, nx, ny, s, color, tl);
+        const r = code ? b.vertex(ax, ay, dx, dy, -ex, -ey, side - 1, code, s, color, tr) : b.vertex(ax, ay, dx, dy, -ex, -ey, -nx, -ny, s, color, tr);
+        if (connect && lastL >= 0) b.quad(lastL, lastR, l, r);
+        lastL = l;
+        lastR = r;
+    };
+    // The same at a cut. `sx`, `sy`: the step of the cut, which moves both corners the same
+    // way. `whole`: without the part's trim, as the part across the cut holds the same corners.
+    const cutPair = (i: number, ex: number, ey: number, nx: number, ny: number, connect: boolean, seg: number, sx: number, sy: number, whole: boolean) => {
+        const share = !trimmed || whole ? 0 : trim![2] ? along[i] / total : 1 - along[i] / total;
+        const tl = share && trim![0] * share, tr = share && trim![1] * share;
+        const code = told(seg, i);
+        // A coded vertex gives the distance along of its end, not its own: one value over the
+        // whole run, which the shader can compare with the pattern without a pixel disagreeing.
+        const ax = AX(i), ay = AY(i), dx = DX(i), dy = DY(i), s = code ? S(tell[seg] === 1 ? 0 : n - 1) : S(i);
+        const side = code ? (tell[seg] === 1 ? sideStart : sideEnd) : 0;
+        const l = code ? b.vertex(ax, ay, dx, dy, ex + sx, ey + sy, side + 1, code, s, color, tl) : b.vertex(ax, ay, dx, dy, ex + sx, ey + sy, nx, ny, s, color, tl);
+        const r = code ? b.vertex(ax, ay, dx, dy, -ex + sx, -ey + sy, side - 1, code, s, color, tr) : b.vertex(ax, ay, dx, dy, -ex + sx, -ey + sy, -nx, -ny, s, color, tr);
         if (connect && lastL >= 0) b.quad(lastL, lastR, l, r);
         lastL = l;
         lastR = r;
@@ -1147,6 +1660,20 @@ function tessellatePath(b: MeshBuilder, px: Polyline, anchorsPx: Polyline, color
     }
 
     for (let i = 0; i < n; i++) {
+        // A cut between tiers: the two corners of the cut and nothing past them.
+        // A trimmed part holds the cut whole too, and steps in from it along the cut's own line:
+        // two parts that held the one edge between different corners could leave a pixel of it
+        // to neither.
+        if (i === 0 && cutStart) {
+            cutPair(i, cutStart[0], cutStart[1], cutStart[2], cutStart[3], false, i, cutStart[4], cutStart[5], true);
+            if (trim && !trim[2]) cutPair(i, cutStart[0], cutStart[1], cutStart[2], cutStart[3], true, i, cutStart[4], cutStart[5], false);
+            continue;
+        }
+        if (i === n - 1 && cutEnd) {
+            if (trim && trim[2]) cutPair(i, cutEnd[0], cutEnd[1], cutEnd[2], cutEnd[3], true, i - 1, cutEnd[4], cutEnd[5], false);
+            cutPair(i, cutEnd[0], cutEnd[1], cutEnd[2], cutEnd[3], true, i - 1, cutEnd[4], cutEnd[5], true);
+            continue;
+        }
         const hasPrev = i > 0 || !!before;
         const hasNext = i < n - 1 || !!after;
         const dPrevX = i > 0 ? sdx[i - 1] : before ? before[0] : 0, dPrevY = i > 0 ? sdy[i - 1] : before ? before[1] : 0;

@@ -101,13 +101,17 @@ describe('setHighlight', () => {
         // Every lit draw comes after every dimmed one: the highlight is on top.
         const lastDimmed = draws.map((d) => d.opacity).lastIndexOf(0.5);
         expect(draws.findIndex((d) => d.opacity === 1)).toBeGreaterThan(lastDimmed);
-        // Three halos, then three outlines, then the lanes: a halo drawn per
-        // route in turn would wash over the lane of the route beside it.
+        // Every halo, then every outline, then the lanes: a halo drawn per
+        // route in turn would wash over the lane of the route beside it. A
+        // route has a group a tier, so there are at least three of each.
         const outsets = lit.map((d) => d.outset);
         const halo = Math.max(...outsets);
         const outline = Math.max(...outsets.filter((o) => o < halo));
-        expect(outsets.slice(0, 3)).toEqual([halo, halo, halo]);
-        expect(outsets.slice(3, 6)).toEqual([outline, outline, outline]);
+        const halos = outsets.filter((o) => o === halo).length;
+        expect(halos).toBeGreaterThanOrEqual(3);
+        expect(outsets.slice(0, halos).every((o) => o === halo)).toBe(true);
+        expect(outsets.slice(halos, 2 * halos).every((o) => o === outline)).toBe(true);
+        expect(outsets.slice(2 * halos).every((o) => o < outline)).toBe(true);
     });
 
     it('dims every route in view though no highlighted route is in the build', () => {
