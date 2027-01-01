@@ -3,7 +3,7 @@
 All notable changes to maplibre-gl-lanes are recorded here. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
-## Unreleased
+## 1.12.0 - 2026-12-31
 
 ### Changed
 
@@ -36,6 +36,10 @@ follows Keep a Changelog, and the project uses semantic versioning.
   look with a casing is now drawn into the offscreen buffer on such a
   map, and laid on the map once, as a translucent look already was.
   MapLibre's stencil buffer is still never written.
+- With the layer's `opacity` below 1, a highlight's `dim`, and `bright`
+  edges together, a bright lane is a little lighter where a dimmed piece
+  of its route from a later tier lies over it. The bright fill has no
+  casing under it on that stretch.
 
 ### Added
 
